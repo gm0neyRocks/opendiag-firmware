@@ -1,0 +1,6 @@
+version: 0.1.0
+description: MCP2517FD / MCP2518FD CAN FD controller as an esp_driver_twai node
+license: Apache-2.0
+dependencies:
+  idf:
+    version: '>=6.0'

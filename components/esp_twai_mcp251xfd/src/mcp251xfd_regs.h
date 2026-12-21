@@ -1,0 +1,297 @@
+/*
+ * SPDX-FileCopyrightText: 2026 gm0ney
+ * SPDX-FileCopyrightText: 2020 Abram Early (Zephyr can_mcp251xfd.h)
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * MCP2517FD / MCP2518FD register map, after Microchip DS20006027 (MCP2518FD
+ * data sheet) and the register header of the Zephyr can_mcp251xfd driver.
+ */
+
+#pragma once
+
+#include <stdint.h>
+
+#define MCP_BIT(n) ((uint32_t)1U << (n))
+#define MCP_GENMASK(h, l)                                                      \
+    ((uint32_t)((~0U) << (l)) & (uint32_t)(~0U >> (31 - (h))))
+#define MCP_FIELD_PREP(mask, val)                                              \
+    (((uint32_t)(val) << __builtin_ctz(mask)) & (mask))
+#define MCP_FIELD_GET(mask, reg) (((reg) & (mask)) >> __builtin_ctz(mask))
+
+/* SPI instructions: 4-bit opcode, 12-bit address, sent big endian. */
+#define MCP_SPI_RESET 0x0000
+#define MCP_SPI_WRITE 0x2000
+#define MCP_SPI_READ 0x3000
+#define MCP_SPI_WRITE_CRC 0xa000
+#define MCP_SPI_READ_CRC 0xb000
+#define MCP_SPI_WRITE_SAFE                                                     \
+    0xc000 /* one byte, executed only if the CRC matches */
+#define MCP_SPI_ADDR_MASK 0x0fff
+
+#define MCP_CRC_POLY 0x8005
+#define MCP_CRC_SEED 0xffff
+
+/* Message RAM */
+#define MCP_RAM_START 0x400
+#define MCP_RAM_SIZE 2048
+
+/* CAN FD controller module SFRs */
+#define MCP_REG_CON 0x000
+#define MCP_CON_TXBWS_MASK MCP_GENMASK(31, 28)
+#define MCP_CON_ABAT MCP_BIT(27)
+#define MCP_CON_REQOP_MASK MCP_GENMASK(26, 24)
+#define MCP_CON_OPMOD_MASK MCP_GENMASK(23, 21)
+#define MCP_CON_TXQEN MCP_BIT(20)
+#define MCP_CON_STEF MCP_BIT(19)
+#define MCP_CON_SERR2LOM MCP_BIT(18)
+#define MCP_CON_ESIGM MCP_BIT(17)
+#define MCP_CON_RTXAT MCP_BIT(16)
+#define MCP_CON_BRSDIS MCP_BIT(12)
+#define MCP_CON_BUSY MCP_BIT(11)
+#define MCP_CON_WFT_MASK MCP_GENMASK(10, 9)
+#define MCP_CON_WFT_T11 3
+#define MCP_CON_WAKFIL MCP_BIT(8)
+#define MCP_CON_PXEDIS MCP_BIT(6)
+#define MCP_CON_ISOCRCEN MCP_BIT(5)
+
+/* Byte 3 of CON holds REQOP (bits 2:0) and ABAT (bit 3). */
+#define MCP_REG_CON_B2 (MCP_REG_CON + 2)
+#define MCP_REG_CON_B3 (MCP_REG_CON + 3)
+
+/* Operation modes (REQOP / OPMOD values) */
+#define MCP_MODE_MIXED 0
+#define MCP_MODE_SLEEP 1
+#define MCP_MODE_INT_LOOPBACK 2
+#define MCP_MODE_LISTENONLY 3
+#define MCP_MODE_CONFIG 4
+#define MCP_MODE_EXT_LOOPBACK 5
+#define MCP_MODE_CAN2_0 6
+#define MCP_MODE_RESTRICTED 7
+
+#define MCP_REG_NBTCFG 0x004
+#define MCP_NBTCFG_BRP_MASK MCP_GENMASK(31, 24)
+#define MCP_NBTCFG_TSEG1_MASK MCP_GENMASK(23, 16)
+#define MCP_NBTCFG_TSEG2_MASK MCP_GENMASK(14, 8)
+#define MCP_NBTCFG_SJW_MASK MCP_GENMASK(6, 0)
+
+#define MCP_REG_DBTCFG 0x008
+#define MCP_DBTCFG_BRP_MASK MCP_GENMASK(31, 24)
+#define MCP_DBTCFG_TSEG1_MASK MCP_GENMASK(20, 16)
+#define MCP_DBTCFG_TSEG2_MASK MCP_GENMASK(11, 8)
+#define MCP_DBTCFG_SJW_MASK MCP_GENMASK(3, 0)
+
+#define MCP_REG_TDC 0x00c
+#define MCP_TDC_EDGFLTEN MCP_BIT(25)
+#define MCP_TDC_SID11EN MCP_BIT(24)
+#define MCP_TDC_TDCMOD_MASK MCP_GENMASK(17, 16)
+#define MCP_TDC_TDCMOD_DISABLED 0
+#define MCP_TDC_TDCMOD_MANUAL 1
+#define MCP_TDC_TDCMOD_AUTO 2
+#define MCP_TDC_TDCO_MASK MCP_GENMASK(14, 8)
+#define MCP_TDC_TDCV_MASK MCP_GENMASK(5, 0)
+#define MCP_TDC_TDCO_MAX 63
+
+#define MCP_REG_TBC 0x010
+
+#define MCP_REG_TSCON 0x014
+#define MCP_TSCON_TSRES MCP_BIT(18)
+#define MCP_TSCON_TSEOF MCP_BIT(17)
+#define MCP_TSCON_TBCEN MCP_BIT(16)
+#define MCP_TSCON_TBCPRE_MASK MCP_GENMASK(9, 0)
+
+#define MCP_REG_VEC 0x018
+
+#define MCP_REG_INT 0x01c
+#define MCP_INT_IVMIE MCP_BIT(31)
+#define MCP_INT_WAKIE MCP_BIT(30)
+#define MCP_INT_CERRIE MCP_BIT(29)
+#define MCP_INT_SERRIE MCP_BIT(28)
+#define MCP_INT_RXOVIE MCP_BIT(27)
+#define MCP_INT_TXATIE MCP_BIT(26)
+#define MCP_INT_SPICRCIE MCP_BIT(25)
+#define MCP_INT_ECCIE MCP_BIT(24)
+#define MCP_INT_TEFIE MCP_BIT(20)
+#define MCP_INT_MODIE MCP_BIT(19)
+#define MCP_INT_TBCIE MCP_BIT(18)
+#define MCP_INT_RXIE MCP_BIT(17)
+#define MCP_INT_TXIE MCP_BIT(16)
+#define MCP_INT_IVMIF MCP_BIT(15)
+#define MCP_INT_WAKIF MCP_BIT(14)
+#define MCP_INT_CERRIF MCP_BIT(13)
+#define MCP_INT_SERRIF MCP_BIT(12)
+#define MCP_INT_RXOVIF MCP_BIT(11)
+#define MCP_INT_TXATIF MCP_BIT(10)
+#define MCP_INT_SPICRCIF MCP_BIT(9)
+#define MCP_INT_ECCIF MCP_BIT(8)
+#define MCP_INT_TEFIF MCP_BIT(4)
+#define MCP_INT_MODIF MCP_BIT(3)
+#define MCP_INT_TBCIF MCP_BIT(2)
+#define MCP_INT_RXIF MCP_BIT(1)
+#define MCP_INT_TXIF MCP_BIT(0)
+/* Flags the host clears by writing 0; the others mirror FIFO status. */
+#define MCP_INT_IF_CLEARABLE                                                   \
+    (MCP_INT_IVMIF | MCP_INT_WAKIF | MCP_INT_CERRIF | MCP_INT_SERRIF |         \
+     MCP_INT_MODIF | MCP_INT_TBCIF)
+#define MCP_INT_IF_MASK 0xffffU
+#define MCP_INT_IE_SHIFT 16
+
+#define MCP_REG_RXIF 0x020
+#define MCP_REG_TXIF 0x024
+#define MCP_REG_RXOVIF 0x028
+#define MCP_REG_TXATIF 0x02c
+#define MCP_REG_TXREQ 0x030
+
+#define MCP_REG_TREC 0x034
+#define MCP_TREC_TXBO MCP_BIT(21)
+#define MCP_TREC_TXBP MCP_BIT(20)
+#define MCP_TREC_RXBP MCP_BIT(19)
+#define MCP_TREC_TXWARN MCP_BIT(18)
+#define MCP_TREC_RXWARN MCP_BIT(17)
+#define MCP_TREC_EWARN MCP_BIT(16)
+#define MCP_TREC_TEC_MASK MCP_GENMASK(15, 8)
+#define MCP_TREC_REC_MASK MCP_GENMASK(7, 0)
+
+#define MCP_REG_BDIAG0 0x038
+#define MCP_REG_BDIAG1 0x03c
+#define MCP_BDIAG1_DLCMM MCP_BIT(31)
+#define MCP_BDIAG1_ESI MCP_BIT(30)
+#define MCP_BDIAG1_DCRCERR MCP_BIT(29)
+#define MCP_BDIAG1_DSTUFERR MCP_BIT(28)
+#define MCP_BDIAG1_DFORMERR MCP_BIT(27)
+#define MCP_BDIAG1_DBIT1ERR MCP_BIT(25)
+#define MCP_BDIAG1_DBIT0ERR MCP_BIT(24)
+#define MCP_BDIAG1_TXBOERR MCP_BIT(23)
+#define MCP_BDIAG1_NCRCERR MCP_BIT(21)
+#define MCP_BDIAG1_NSTUFERR MCP_BIT(20)
+#define MCP_BDIAG1_NFORMERR MCP_BIT(19)
+#define MCP_BDIAG1_NACKERR MCP_BIT(18)
+#define MCP_BDIAG1_NBIT1ERR MCP_BIT(17)
+#define MCP_BDIAG1_NBIT0ERR MCP_BIT(16)
+
+/* Transmit event FIFO */
+#define MCP_REG_TEFCON 0x040
+#define MCP_TEFCON_FSIZE_MASK MCP_GENMASK(28, 24)
+#define MCP_TEFCON_FRESET MCP_BIT(10)
+#define MCP_TEFCON_UINC MCP_BIT(8)
+#define MCP_TEFCON_TEFTSEN MCP_BIT(5)
+#define MCP_TEFCON_TEFOVIE MCP_BIT(3)
+#define MCP_TEFCON_TEFNEIE MCP_BIT(0)
+
+#define MCP_REG_TEFSTA 0x044
+#define MCP_TEFSTA_TEFOVIF MCP_BIT(3)
+#define MCP_TEFSTA_TEFFIF MCP_BIT(2)
+#define MCP_TEFSTA_TEFHIF MCP_BIT(1)
+#define MCP_TEFSTA_TEFNEIF MCP_BIT(0)
+
+#define MCP_REG_TEFUA 0x048
+
+/* Transmit queue (FIFO 0); this driver leaves it disabled. */
+#define MCP_REG_TXQCON 0x050
+
+/* FIFO 1..31 */
+#define MCP_REG_FIFOCON(x) (0x050 + 0xc * (x))
+#define MCP_FIFOCON_PLSIZE_MASK MCP_GENMASK(31, 29)
+#define MCP_FIFOCON_FSIZE_MASK MCP_GENMASK(28, 24)
+#define MCP_FIFOCON_TXAT_MASK MCP_GENMASK(22, 21)
+#define MCP_FIFOCON_TXAT_ONE_SHOT 0
+#define MCP_FIFOCON_TXAT_THREE_SHOT 1
+#define MCP_FIFOCON_TXAT_UNLIMITED 3
+#define MCP_FIFOCON_TXPRI_MASK MCP_GENMASK(20, 16)
+#define MCP_FIFOCON_FRESET MCP_BIT(10)
+#define MCP_FIFOCON_TXREQ MCP_BIT(9)
+#define MCP_FIFOCON_UINC MCP_BIT(8)
+#define MCP_FIFOCON_TXEN MCP_BIT(7)
+#define MCP_FIFOCON_RTREN MCP_BIT(6)
+#define MCP_FIFOCON_RXTSEN MCP_BIT(5)
+#define MCP_FIFOCON_TXATIE MCP_BIT(4)
+#define MCP_FIFOCON_RXOVIE MCP_BIT(3)
+#define MCP_FIFOCON_TFERFFIE MCP_BIT(2)
+#define MCP_FIFOCON_TFHRFHIE MCP_BIT(1)
+#define MCP_FIFOCON_TFNRFNIE MCP_BIT(0)
+
+#define MCP_REG_FIFOSTA(x) (0x054 + 0xc * (x))
+#define MCP_FIFOSTA_FIFOCI_MASK MCP_GENMASK(12, 8)
+#define MCP_FIFOSTA_TXABT MCP_BIT(7)
+#define MCP_FIFOSTA_TXLARB MCP_BIT(6)
+#define MCP_FIFOSTA_TXERR MCP_BIT(5)
+#define MCP_FIFOSTA_TXATIF MCP_BIT(4)
+#define MCP_FIFOSTA_RXOVIF MCP_BIT(3)
+#define MCP_FIFOSTA_TFERFFIF MCP_BIT(2)
+#define MCP_FIFOSTA_TFHRFHIF MCP_BIT(1)
+#define MCP_FIFOSTA_TFNRFNIF MCP_BIT(0)
+
+#define MCP_REG_FIFOUA(x) (0x058 + 0xc * (x))
+
+/* Filters: FLTCON is byte addressed, one byte per filter. */
+#define MCP_REG_FLTCON_BYTE(m) (0x1d0 + (m))
+#define MCP_FLTCON_FLTEN MCP_BIT(7)
+#define MCP_FLTCON_FBP_MASK MCP_GENMASK(4, 0)
+
+#define MCP_REG_FLTOBJ(x) (0x1f0 + 0x8 * (x))
+#define MCP_FLTOBJ_EXIDE MCP_BIT(30)
+#define MCP_FLTOBJ_SID11 MCP_BIT(29)
+#define MCP_FLTOBJ_EID_MASK MCP_GENMASK(28, 11)
+#define MCP_FLTOBJ_SID_MASK MCP_GENMASK(10, 0)
+
+#define MCP_REG_FLTMASK(x) (0x1f4 + 0x8 * (x))
+#define MCP_MASK_MIDE MCP_BIT(30)
+#define MCP_MASK_MSID11 MCP_BIT(29)
+#define MCP_MASK_MEID_MASK MCP_GENMASK(28, 11)
+#define MCP_MASK_MSID_MASK MCP_GENMASK(10, 0)
+
+#define MCP_NUM_FILTERS 32
+
+/* Message objects (little endian words in RAM) */
+#define MCP_OBJ_ID_SID11 MCP_BIT(29)
+#define MCP_OBJ_ID_EID_MASK MCP_GENMASK(28, 11)
+#define MCP_OBJ_ID_SID_MASK MCP_GENMASK(10, 0)
+#define MCP_OBJ_FLAGS_SEQ_MASK MCP_GENMASK(15, 9) /* 7 bits on both parts */
+#define MCP_OBJ_FLAGS_FILHIT_MASK MCP_GENMASK(15, 11)
+#define MCP_OBJ_FLAGS_ESI MCP_BIT(8)
+#define MCP_OBJ_FLAGS_FDF MCP_BIT(7)
+#define MCP_OBJ_FLAGS_BRS MCP_BIT(6)
+#define MCP_OBJ_FLAGS_RTR MCP_BIT(5)
+#define MCP_OBJ_FLAGS_IDE MCP_BIT(4)
+#define MCP_OBJ_FLAGS_DLC_MASK MCP_GENMASK(3, 0)
+#define MCP_OBJ_SEQ_MODULO 128
+
+#define MCP_TXOBJ_HDR 8  /* ID, flags */
+#define MCP_RXOBJ_HDR 12 /* ID, flags, timestamp (RXTSEN) */
+#define MCP_TEFOBJ_SIZE 8
+
+/* Special function registers */
+#define MCP_REG_OSC 0xe00
+#define MCP_OSC_SCLKRDY MCP_BIT(12)
+#define MCP_OSC_OSCRDY MCP_BIT(10)
+#define MCP_OSC_PLLRDY MCP_BIT(8)
+#define MCP_OSC_CLKODIV_MASK MCP_GENMASK(6, 5)
+#define MCP_OSC_CLKODIV_10 3
+#define MCP_OSC_SCLKDIV MCP_BIT(4)
+#define MCP_OSC_LPMEN MCP_BIT(3)
+#define MCP_OSC_OSCDIS MCP_BIT(2)
+#define MCP_OSC_PLLEN MCP_BIT(0)
+
+#define MCP_REG_IOCON 0xe04
+
+#define MCP_REG_CRC 0xe08
+#define MCP_CRC_FERRIE MCP_BIT(25)
+#define MCP_CRC_CRCERRIE MCP_BIT(24)
+#define MCP_CRC_FERRIF MCP_BIT(17)
+#define MCP_CRC_CRCERRIF MCP_BIT(16)
+#define MCP_CRC_IF_MASK (MCP_CRC_FERRIF | MCP_CRC_CRCERRIF)
+#define MCP_REG_CRC_B2 (MCP_REG_CRC + 2)
+
+#define MCP_REG_ECCCON 0xe0c
+#define MCP_ECCCON_DEDIE MCP_BIT(2)
+#define MCP_ECCCON_SECIE MCP_BIT(1)
+#define MCP_ECCCON_ECCEN MCP_BIT(0)
+
+#define MCP_REG_ECCSTAT 0xe10
+#define MCP_ECCSTAT_ERRADDR_MASK MCP_GENMASK(27, 16)
+#define MCP_ECCSTAT_DEDIF MCP_BIT(2)
+#define MCP_ECCSTAT_SECIF MCP_BIT(1)
+
+#define MCP_REG_DEVID 0xe14 /* MCP2518FD only; reads 0 on MCP2517FD */
+#define MCP_DEVID_ID_MASK MCP_GENMASK(7, 4)
+#define MCP_DEVID_REV_MASK MCP_GENMASK(3, 0)
