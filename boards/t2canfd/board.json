@@ -1,0 +1,22 @@
+{
+    "name": "LILYGO T-2Can-FD",
+    "default": false,
+    "download_steps": [
+        {
+            "title": "Hold the BOOT button",
+            "text": "Press and hold the BOOT button on the T-2Can-FD. Keep holding it through the next step."
+        },
+        {
+            "title": "Plug in the USB cable",
+            "text": "While still holding BOOT, connect the T-2Can-FD to your computer's USB port. Release the button once it's plugged in."
+        }
+    ],
+    "finish_note": "When the update finishes, unplug the T-2Can-FD and plug it back in normally.",
+    "info_url": "https://github.com/Xinyuan-LilyGO/T-2Can",
+    "maintainers": [
+        {
+            "name": "gm0ney",
+            "github": "gm0neyRocks"
+        }
+    ]
+}
