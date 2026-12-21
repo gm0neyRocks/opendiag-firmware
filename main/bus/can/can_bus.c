@@ -79,7 +79,45 @@ static bool listen_only_active;
  * transceiver at open. ponytail: one bus at a time - two at once needs a
  * second controller (an external MCP2515 or a newer chip). */
 static bool aux_requested;
+
+/* A board whose CAN0 transceiver has no silent input leaves PIN_CAN0_SILENT
+ * undefined. There the controller is the only guard, and on this chip it is
+ * not enough: in listen-only mode the TWAI controller still puts dominant bits
+ * out when it sees errors, as at the wrong bit rate (ESP-IDF's
+ * TWAI_LL_HAS_LOM_DOM_ISSUE; its REC = 128 workaround does not cover it, per
+ * the WiCAN firmware's bench measurement of 445 error frames a second on a
+ * 250k bus with a node listening at 500k). So on such a board a listen-only
+ * node is opened with no TX pin at all, which the driver allows, and the pad
+ * is held recessive as a plain GPIO. Nothing in the controller can then reach
+ * the transceiver. */
+#ifdef PIN_CAN0_SILENT
+#define CAN_HAS_SILENT_PIN 1
 static gpio_num_t silent_pin = PIN_CAN0_SILENT; /* transceiver in use */
+#else
+#define CAN_HAS_SILENT_PIN 0
+#if OPENDIAG_HAS_CAN1
+#error "a board with CAN1 must define PIN_CAN0_SILENT and PIN_CAN1_SILENT"
+#endif
+#endif
+
+/* Silence the transceiver in use, or let it drive the bus. A no-op on a board
+ * without a silent input: there the TX pad routing does the job (see above). */
+static void transceiver_silence(bool silent) {
+#if CAN_HAS_SILENT_PIN
+    gpio_set_level(silent_pin, silent ? 1 : 0);
+#else
+    (void)silent;
+#endif
+}
+
+#if !CAN_HAS_SILENT_PIN
+/* Take the CAN0 TX pad off the controller and hold it recessive (high). */
+static void can_tx_pad_recessive(void) {
+    gpio_reset_pin(PIN_CAN0_TX);
+    gpio_set_level(PIN_CAN0_TX, 1);
+    gpio_set_direction(PIN_CAN0_TX, GPIO_MODE_OUTPUT);
+}
+#endif
 static bool link_down_pending;
 static portMUX_TYPE task_notify_lock = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t task_exit_semaphore = NULL;
@@ -529,7 +567,7 @@ static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only) {
     if (aux_requested)
         listen_only = true;
     silent_pin = aux_requested ? PIN_CAN1_SILENT : PIN_CAN0_SILENT;
-#else
+#elif CAN_HAS_SILENT_PIN
     silent_pin = PIN_CAN0_SILENT; /* no CAN1 on this board */
 #endif
     manual_recovery = manual;
@@ -542,8 +580,12 @@ static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only) {
 #if OPENDIAG_HAS_CAN1
                 .tx = aux_requested ? PIN_CAN1_TX : PIN_CAN0_TX,
                 .rx = aux_requested ? PIN_CAN1_RX : PIN_CAN0_RX,
-#else
+#elif CAN_HAS_SILENT_PIN
                 .tx = PIN_CAN0_TX,
+                .rx = PIN_CAN0_RX,
+#else
+                /* No silent input: a listen-only node gets no TX pin. */
+                .tx = listen_only ? GPIO_NUM_NC : PIN_CAN0_TX,
                 .rx = PIN_CAN0_RX,
 #endif
                 .quanta_clk_out = GPIO_NUM_NC,
@@ -565,6 +607,12 @@ static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only) {
     };
 
     ESP_LOGI(TAG, "Init CAN driver\n");
+
+#if !CAN_HAS_SILENT_PIN
+    /* The node takes the pad over when it has a TX pin; when it has none, the
+     * pad must already be recessive and stay that way. */
+    can_tx_pad_recessive();
+#endif
 
     /* Deep enough to hold what a saturated 500 kbit/s bus delivers between two
      * drains by the client above: the SLCAN front-end empties this every 2 ms,
@@ -643,7 +691,7 @@ static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only) {
 
     /* Let the transceiver drive the bus. Active high, so low is not silent.
      * In listen-only it stays silent: a second guard besides the controller. */
-    gpio_set_level(silent_pin, listen_only ? 1 : 0);
+    transceiver_silence(listen_only);
     can_started = true;
 
     ESP_LOGI(TAG, "Init CAN driver - Done!\n");
@@ -663,12 +711,18 @@ fail:
 
 esp_err_t can_bus_teardown(void) {
     can_started = false;
-    gpio_set_level(silent_pin, 1);
+    transceiver_silence(true);
 
     esp_err_t err = can_bus_stop_task();
     if (err != ESP_OK)
         return err;
     err = can_bus_release();
+#if !CAN_HAS_SILENT_PIN
+    /* Once the node is gone the pad is ours again: hold it recessive rather
+     * than leave it to whatever the driver released it as. */
+    if (can_node == NULL)
+        can_tx_pad_recessive();
+#endif
     if (err == ESP_OK)
         ESP_LOGI(TAG, "Teardown CAN driver - Done!");
     return err;
@@ -746,7 +800,9 @@ static int wait_tx_done(bus_tx_control_t *control) {
     /* Silence queued frames now. Managed TX leaves RX storage alive until the
      * owner joins this worker and closes the node. */
     can_started = false;
-    gpio_set_level(silent_pin, 1);
+    /* Without a silent input, disabling the node is what silences it: a
+     * controller in reset mode holds its TX output recessive. */
+    transceiver_silence(true);
     esp_err_t cleanup =
         control ? twai_node_disable(can_node) : can_bus_teardown();
     if (cleanup != ESP_OK)

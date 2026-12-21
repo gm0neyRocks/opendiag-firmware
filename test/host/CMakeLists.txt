@@ -147,6 +147,7 @@ set(SUITES
     test_j2534_misc_cov
     test_j2534_wire_cov
     test_can_driver_cov
+    test_can_driver_nosilent
 )
 
 set(test_elm327_at_FW      ${ELM327_FW})
@@ -228,6 +229,7 @@ set(test_j2534_cfg_cov_FW     ${test_j2534_FW})
 set(test_j2534_misc_cov_FW    ${test_j2534_FW})
 set(test_j2534_wire_cov_FW    ${test_j2534_FW})
 set(test_can_driver_cov_FW    ${test_can_driver_FW})
+set(test_can_driver_nosilent_FW ${test_can_driver_FW})
 
 # Public-API contracts load the real firmware core behind a loopback wire peer.
 add_library(j2534_contract_firmware SHARED EXCLUDE_FROM_ALL
@@ -253,9 +255,16 @@ foreach(suite ${SUITES})
     if(suite STREQUAL "test_can_driver" OR suite STREQUAL "test_kline_driver"
        OR suite STREQUAL "test_bus_tx_worker"
        OR suite STREQUAL "test_kline_init_cov" OR suite STREQUAL "test_kline_api_cov"
-       OR suite STREQUAL "test_bus_tx_worker_cov" OR suite STREQUAL "test_can_driver_cov")
+       OR suite STREQUAL "test_bus_tx_worker_cov" OR suite STREQUAL "test_can_driver_cov"
+       OR suite STREQUAL "test_can_driver_nosilent")
         target_include_directories(${suite} BEFORE PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/driver_stubs)
+    endif()
+    # Built against a board with no transceiver silent input, whatever
+    # OPENDIAG_BOARD is: the pin map ahead of the selected one.
+    if(suite STREQUAL "test_can_driver_nosilent")
+        target_include_directories(${suite} BEFORE PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/board_no_silent)
     endif()
 
     if(COVERAGE)

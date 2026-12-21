@@ -83,9 +83,17 @@ void board_setup(void) {
 
     /* CAN0 transceiver: silent until a bus is actually opened, so the
      * adapter cannot drive a vehicle bus it was only plugged into. */
+#ifdef PIN_CAN0_SILENT
     gpio_reset_pin(PIN_CAN0_SILENT);
     gpio_set_level(PIN_CAN0_SILENT, 1);
     gpio_set_direction(PIN_CAN0_SILENT, GPIO_MODE_OUTPUT);
+#else
+    /* No silent input on this board's transceiver: hold the TX pad recessive
+     * instead, until a bus is opened (see can_bus.c). */
+    gpio_reset_pin(PIN_CAN0_TX);
+    gpio_set_level(PIN_CAN0_TX, 1);
+    gpio_set_direction(PIN_CAN0_TX, GPIO_MODE_OUTPUT);
+#endif
 
 #if OPENDIAG_HAS_CAN1
     /* CAN1 (AUX_CAN header) likewise: left floating, the TJA1051's pull-down
