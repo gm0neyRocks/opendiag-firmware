@@ -12,7 +12,7 @@ This manual covers setting up and using the OpenDIAG adapter.
 | Vehicle protocols | CAN (ISO 15765-4), K-Line and L-Line (ISO 9141-2, ISO 14230-4 KWP), SAE J1850 PWM, SAE J1850 VPW |
 | CAN transceivers | 2 (one on the OBD-II connector, one on the auxiliary port) |
 | Host interfaces | USB (two virtual serial ports) and Bluetooth Low Energy |
-| Host protocols | ELM327 AT commands, SAE J2534 pass-thru, SLCAN |
+| Host protocols | ELM327 AT commands, SAE J2534 pass-thru, SLCAN, GVRET (SavvyCAN) |
 | Vehicle supply input | 10 V – 26 V from OBD-II pin 16 |
 | High-side drivers | 6, on OBD-II pins 6, 9, 11, 12, 13, 14 |
 | Low-side driver | 1, on OBD-II pin 15 |
@@ -434,14 +434,42 @@ The next CAN open, from any mode, then uses the auxiliary port, and **always lis
 adapter never transmits on a bus tapped there, whatever the software asks for. `canport obd` goes
 back to the OBD-II connector, and so does a restart.
 
-- Only one CAN bus works at a time: the processor has a single CAN controller.
+- Only one CAN bus works at a time: the processor has a single CAN controller. (Not so on the
+  T-2Can-FD, below.)
 - `canport` is refused while a CAN bus is open. Close it first.
 - Keep the tap short and twisted, and don't add a terminating resistor.
 
 **LILYGO T-2Can-FD:** here `canport aux` is the board's CAN1 port, which has a CAN controller of its
 own (an MCP2518FD). It is a full port, not a listen-only tap: it transmits and acknowledges unless
-the software opens the channel listen-only. `canport obd` is CAN0. Still only one of the two is
-open at a time, and CAN1 runs classic CAN only for now.
+the software opens the channel listen-only. `canport obd` is CAN0. ELM327, SLCAN and J2534 use the
+port chosen here, one at a time and as classic CAN. [GVRET mode](#gvret-mode-for-savvycan) uses both
+ports at once, with CAN FD on CAN1.
+
+---
+
+## GVRET mode for SavvyCAN
+
+GVRET is the native protocol of [SavvyCAN](https://www.savvycan.com/). Unlike the other modes it
+serves every CAN port the board has at the same time: on the LILYGO T-2Can-FD, bus 0 is CAN0
+(classic CAN) and bus 1 is CAN1 (CAN FD). On a board with one CAN controller there is only bus 0.
+
+In SavvyCAN, add a **serial (GVRET)** connection to the data port. You don't have to switch modes
+first: the adapter recognises SavvyCAN's opening bytes and changes over from ELM327 by itself.
+
+- **Connecting opens both buses at 500 kbit/s, able to transmit.** They acknowledge frames from that
+  moment. If the bus runs at another speed, unplug it until you have set the speed in SavvyCAN, or
+  the adapter will disturb it with error frames.
+- Set each bus's speed, listen-only and on/off in SavvyCAN's connection window.
+- For CAN FD, use a SavvyCAN built from its `QT6WIP` branch after 10 October 2026, such as the
+  `continuous-QT6` download. It has **Enable CAN FD** and **CAN FD Data Rate** in the same window
+  for bus 1: 1, 2, 4 or 5 Mbit/s. Older versions can't send FD frames and misread received ones.
+  Classic CAN works in both.
+- `canfd` in the debug shell sets the data rate CAN1 opens with, for clients that can't:
+  `canfd 2000000` (the default), `1000000`, `4000000`, `5000000`, or `canfd off` for classic CAN
+  only. An FD-enabled bus also carries classic frames.
+- Connecting over USB takes SavvyCAN about eight seconds. It first opens the port with DTR and RTS
+  off, which the adapter takes for a closed port, and then tries again.
+- If a bus stops accepting frames, those sent to it are dropped and the other bus carries on.
 
 Each command ends with a CR. An LF also ends a command, so CRLF and LF-only tools both work.
 
@@ -453,14 +481,15 @@ channel is reopened with `O` or `L`.
 
 ## Switching modes
 
-The data link runs one of three modes at a time: **elm327** (the default), **j2534**, or
-**slcan**.
+The data link runs one of four modes at a time: **elm327** (the default), **j2534**, **slcan**, or
+**gvret**.
 
 | From | How to switch |
 | --- | --- |
 | Debug shell | `mode <name>`, for example `mode slcan` |
 | BLE control characteristic | `MODE=<name>` |
 | Inside ELM327 | `AT VIF PASSTHRU` or `AT VIF SLCAN` |
+| Automatically | A GVRET client such as SavvyCAN is recognised by its first bytes |
 
 Keep in mind:
 
@@ -516,6 +545,7 @@ for the list of commands.
 | `elmtrace on` / `elmtrace off` | Copy every ELM327 request (`ELMTRC: >`) and reply (`ELMTRC: <`) to this console, whether the link is on USB or Bluetooth. Closing the console turns it off |
 | `ctrl <command>` | Run a [control command](#control-commands) |
 | `canport obd` / `canport aux` | Choose where the next CAN open goes: the OBD socket (pins 6/14, default) or the AUX_CAN header J3 (pin 1 CAN-H, pin 2 CAN-L, pin 3 GND, no termination). `aux` is always listen-only, so a tapped bus is never driven (except on the T-2Can-FD, where it is the CAN1 port and can transmit). Only one CAN at a time. A reset goes back to `obd` |
+| `canfd` / `canfd <rate>` / `canfd off` | T-2Can-FD only: show or set CAN1's CAN FD data rate in GVRET mode. Applies when the bus is next opened. A reset goes back to 2 Mbit/s |
 | `ble` | Show pairing status and, while a client is connected, what the connection settled on: ATT MTU, connection interval, latency, supervision timeout, PHY, and whether it is encrypted and bonded |
 | `ble pair` | Open the Bluetooth pairing window |
 | `ble forget` | Forget every paired phone |

@@ -19,6 +19,7 @@
 #include "comm_iface.h"
 #include "common.h"
 #include "elm327_at.h"
+#include "gvret.h"
 #include "j1850_pwm.h"
 #include "j1850_vpw.h"
 #include "j2534.h"
@@ -1724,7 +1725,7 @@ static void canport_command(int argc, char **argv) {
         return;
     }
     if (argc == 2) {
-        esp_err_t err = can_bus_use_aux(aux);
+        esp_err_t err = vif_can_use_aux(aux);
         if (err == ESP_ERR_NOT_SUPPORTED) {
             printf("canport: this board has no second CAN port\n");
             return;
@@ -1734,8 +1735,32 @@ static void canport_command(int argc, char **argv) {
             return;
         }
     }
-    printf("canport: %s\n", can_bus_aux() ? CANPORT_AUX : CANPORT_OBD);
+    printf("canport: %s\n", vif_can_aux() ? CANPORT_AUX : CANPORT_OBD);
 }
+
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+/** @brief 'canfd': the data rate CAN1 opens with for GVRET clients. */
+static void canfd_command(int argc, char **argv) {
+    if (argc == 2) {
+        uint32_t rate =
+            strcmp(argv[1], "off") == 0 ? 0 : strtoul(argv[1], NULL, 10);
+        if ((!rate && strcmp(argv[1], "off") != 0) ||
+            !gvret_set_data_rate(rate)) {
+            printf("canfd: 1000000, 2000000, 4000000, 5000000 or off\n");
+            return;
+        }
+    } else if (argc != 1) {
+        printf("Usage: canfd [<data bit rate>|off]\n");
+        return;
+    }
+    uint32_t rate = gvret_data_rate();
+    if (rate)
+        printf("canfd: CAN1 data phase %lu bit/s in GVRET mode\n",
+               (unsigned long)rate);
+    else
+        printf("canfd: off, CAN1 is classic CAN in GVRET mode\n");
+}
+#endif
 
 /**
  * @brief Command handler for 'comm'
@@ -1808,6 +1833,10 @@ const shell_command_t commands[] = {
     {"canport", canport_command,
      "CAN port for the next open: " CANPORT_OBD " or " CANPORT_AUX
      ". Usage: canport [obd|aux]"},
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+    {"canfd", canfd_command,
+     "CAN1's CAN FD data rate in GVRET mode. Usage: canfd [<rate>|off]"},
+#endif
     {NULL, NULL, NULL} // End of list marker
 };
 

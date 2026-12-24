@@ -25,6 +25,10 @@ typedef struct {
     /** True when a client is attached. May be NULL, meaning always connected.
      */
     bool (*is_connected)(void);
+    /** The receive buffer has room again. Called without the lock, from the
+     *  reader's task, after every read. NULL for a transport that cannot hold
+     *  its sender off. */
+    void (*rx_resume)(void);
 } comm_port_ops_t;
 
 /**
@@ -102,6 +106,14 @@ void comm_port_client_gone(comm_port_id_t port_id);
  * have emitted has been and gone.
  */
 void comm_port_client_ready(comm_port_id_t port_id);
+
+/**
+ * @brief Bytes comm_port_rx() will take now without dropping any.
+ *
+ * For a transport that can make its sender wait. It takes no more than this
+ * off the wire, and carries on from its rx_resume().
+ */
+size_t comm_port_rx_room(comm_port_id_t port_id);
 
 /**
  * @brief Number of receive chunks dropped because the port's buffer was full.

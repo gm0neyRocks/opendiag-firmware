@@ -20,22 +20,26 @@
 
 typedef enum {
     VIF_BUS_NONE = 0,
-    VIF_BUS_CAN,
+    VIF_BUS_CAN, /**< The selected CAN port; see vif_can_use_aux(). */
     VIF_BUS_KLINE,
     VIF_BUS_J1850_PWM,
     VIF_BUS_J1850_VPW,
+    /* A CAN port by name, for a client that uses both. CAN1 exists only where
+     * it has a controller of its own (OPENDIAG_HAS_CAN1_MCP251XFD). */
+    VIF_BUS_CAN0,
+    VIF_BUS_CAN1,
 } vif_bus_t;
 
 /**
  * @brief How many buses can be live at once.
  *
  * One per group of buses that share wiring, which is what a claim is really
- * against: CAN, K-Line, and the J1850 pair. PWM and VPW count once between
- * them because they share the transceiver's TX pins and its mode select, so
- * only one modulation can be on the connector at a time. Everything else is
- * independently wired and can run together.
+ * against: CAN, a second CAN port, K-Line, and the J1850 pair. PWM and VPW
+ * count once between them because they share the transceiver's TX pins and its
+ * mode select, so only one modulation can be on the connector at a time.
+ * Everything else is independently wired and can run together.
  */
-#define VIF_BUS_GROUPS 3
+#define VIF_BUS_GROUPS 4
 
 /**
  * @brief Who a claim belongs to.
@@ -198,6 +202,19 @@ bool vif_link_service(void);
  */
 void vif_link_set_frontend(const vif_frontend_t *fe);
 
+/** Most input a front-end can hand to the one replacing it. */
+#define VIF_HANDOVER_MAX 64
+
+/**
+ * @brief Install @p fe and give it @p len bytes the current one was sent.
+ *
+ * For a front-end that recognises another grammar in its input: the client has
+ * already started talking and will not repeat itself. Called from feed(), which
+ * must then return without reading on. The bytes reach @p fe 's feed() first.
+ */
+void vif_link_handover(const vif_frontend_t *fe, const uint8_t *data,
+                       size_t len);
+
 /** @brief Name of the front-end currently installed, or NULL. */
 const char *vif_link_frontend_name(void);
 
@@ -249,6 +266,16 @@ void vif_link_flush(void);
  */
 
 /**
+ * @brief Choose which CAN port VIF_BUS_CAN means, for every owner.
+ *
+ * The clients that use one bus ask for VIF_BUS_CAN and follow this. Refused
+ * with ESP_ERR_INVALID_STATE while such a claim is held, and with
+ * ESP_ERR_NOT_SUPPORTED on a board with one port. Not kept across a reset.
+ */
+esp_err_t vif_can_use_aux(bool aux);
+bool vif_can_aux(void);
+
+/**
  * @brief Claim a bus and bring its driver up.
  *
  * Fails with ESP_ERR_INVALID_STATE when the other owner holds this bus or one
@@ -290,10 +317,11 @@ const char *vif_bus_name(vif_bus_t bus);
  * cannot open a bus only learns that it cannot, not who has it.
  */
 typedef struct {
-    vif_bus_t bus;     /**< VIF_BUS_NONE when the group is idle. */
-    uint32_t bitrate;  /**< CAN bit rate; 0 for the byte buses. */
-    bool listen_only;  /**< CAN opened without driving the bus. */
-    vif_owner_t owner; /**< Only meaningful when the group is held. */
+    vif_bus_t bus;         /**< VIF_BUS_NONE when the group is idle. */
+    uint32_t bitrate;      /**< CAN bit rate; 0 for the byte buses. */
+    uint32_t data_bitrate; /**< CAN FD data rate; 0 for a classic bus. */
+    bool listen_only;      /**< CAN opened without driving the bus. */
+    vif_owner_t owner;     /**< Only meaningful when the group is held. */
 } vif_bus_claim_t;
 
 /** @brief Snapshot every group's claim. Idle groups come back VIF_BUS_NONE. */

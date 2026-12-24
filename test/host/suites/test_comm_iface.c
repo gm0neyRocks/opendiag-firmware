@@ -340,3 +340,64 @@ TEST(the_backlog_is_what_the_client_is_ahead_by) {
     comm_port_client_gone(P0);
     TEST_ASSERT_EQUAL_INT(0, (int)comm_port_rx_pending(P0));
 }
+
+/* ------------------------------------------------------------------ *
+ * A transport that makes its sender wait
+ * ------------------------------------------------------------------ */
+
+static comm_port_id_t patient;
+static uint8_t next_out;     /* the sender's next byte */
+static size_t still_to_send; /* what it has not been able to deliver */
+
+static int patient_write(const void *buf, uint32_t len) { return (int)len; }
+
+static void patient_deliver(void) {
+    uint8_t b[7];
+    size_t room;
+
+    while (still_to_send && (room = comm_port_rx_room(patient)) > 0) {
+        size_t n = sizeof(b);
+        n = n < room ? n : room;
+        n = n < still_to_send ? n : still_to_send;
+        for (size_t i = 0; i < n; i++)
+            b[i] = next_out++;
+        still_to_send -= n;
+        comm_port_rx(patient, b, n);
+    }
+}
+
+static void patient_start(size_t bytes) {
+    static const comm_port_ops_t ops = {.write = patient_write,
+                                        .rx_resume = patient_deliver};
+    patient = comm_port_register("PAT", &ops, 32);
+    TEST_ASSERT(patient != COMM_INVALID_PORT_ID);
+    next_out = 0;
+    still_to_send = bytes;
+    patient_deliver();
+}
+
+TEST(a_sender_that_waits_for_room_loses_nothing) {
+    uint8_t buf[10], expected = 0;
+    size_t n, total = 0;
+
+    patient_start(1000);
+    TEST_ASSERT_EQUAL_INT(0, comm_port_rx_room(patient));
+    TEST_ASSERT(still_to_send > 0);
+    while ((n = comm_port_read(patient, buf, sizeof(buf), 0)) > 0) {
+        for (size_t i = 0; i < n; i++)
+            TEST_ASSERT_EQUAL_INT(expected++, buf[i]);
+        total += n;
+    }
+    TEST_ASSERT_EQUAL_INT(1000, (int)total);
+    TEST_ASSERT_EQUAL_INT(0, comm_port_rx_dropped(patient));
+}
+
+TEST(what_a_departed_client_had_waiting_does_not_reach_the_next) {
+    uint8_t buf[10];
+
+    patient_start(50); /* 32 in the buffer, 18 held back */
+    comm_port_client_gone(patient);
+    TEST_ASSERT_EQUAL_INT(0, still_to_send);
+    TEST_ASSERT_EQUAL_INT(0, comm_port_read(patient, buf, sizeof(buf), 0));
+    TEST_ASSERT_EQUAL_INT(32, comm_port_rx_room(patient));
+}

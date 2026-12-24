@@ -14,9 +14,17 @@ struct driver_queue {
     void *data;
 };
 static struct driver_queue *objects;
-static TaskFunction_t worker;
-static void *worker_arg;
-static bool worker_alive;
+/* A worker is told apart by the semaphore it gives on its way out, which its
+ * creator made just before it. */
+static struct driver_worker {
+    TaskFunction_t fn;
+    void *arg;
+    bool alive;
+    struct driver_queue *exit_sem;
+} workers[DRIVER_WORKERS];
+static struct driver_worker *running;
+static struct driver_queue *last_binary;
+int driver_max_workers = 1;
 int driver_allocations, driver_live_objects, driver_fail_allocation;
 int driver_queue_set_waits;
 bool driver_fail_task, driver_exit_on_wait;
@@ -24,10 +32,38 @@ int driver_set_joins, driver_fail_set_join;
 int driver_task_starts, driver_task_exits, driver_notifications;
 uint32_t (*driver_notify_take_hook)(void);
 
+static int workers_alive(void) {
+    int n = 0;
+    for (int i = 0; i < DRIVER_WORKERS; i++)
+        n += workers[i].alive;
+    return n;
+}
+
+/* The worker that gives @p sem, or with one alive, that one. */
+static struct driver_worker *worker_for(struct driver_queue *sem) {
+    struct driver_worker *only = NULL;
+    for (int i = 0; i < DRIVER_WORKERS; i++) {
+        if (!workers[i].alive)
+            continue;
+        if (sem && workers[i].exit_sem == sem)
+            return &workers[i];
+        only = &workers[i];
+    }
+    return workers_alive() == 1 ? only : NULL;
+}
+
+static void run_worker(struct driver_worker *w) {
+    TEST_ASSERT_NOT_NULL(w);
+    running = w;
+    w->fn(w->arg);
+    running = NULL;
+    TEST_ASSERT_FALSE(w->alive);
+}
+
 void driver_rtos_reset(void) {
     driver_queue_set_waits = 0;
     TEST_ASSERT_EQUAL_INT(0, driver_live_objects);
-    TEST_ASSERT_FALSE(worker_alive);
+    TEST_ASSERT_EQUAL_INT(0, workers_alive());
     while (objects) {
         struct driver_queue *next = objects->next;
         free(objects);
@@ -38,7 +74,9 @@ void driver_rtos_reset(void) {
     driver_task_starts = driver_task_exits = driver_notifications = 0;
     driver_fail_task = driver_exit_on_wait = false;
     driver_notify_take_hook = NULL;
-    worker = NULL;
+    memset(workers, 0, sizeof(workers));
+    last_binary = NULL;
+    driver_max_workers = 1;
 }
 
 QueueHandle_t xQueueCreate(UBaseType_t count, UBaseType_t size) {
@@ -140,7 +178,10 @@ SemaphoreHandle_t xSemaphoreCreateMutex(void) {
     }
     return q;
 }
-SemaphoreHandle_t xSemaphoreCreateBinary(void) { return xQueueCreate(1, 0); }
+SemaphoreHandle_t xSemaphoreCreateBinary(void) {
+    last_binary = xQueueCreate(1, 0);
+    return last_binary;
+}
 BaseType_t xSemaphoreGive(SemaphoreHandle_t sem) {
     return xQueueSend(sem, NULL, 0);
 }
@@ -151,8 +192,9 @@ BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t wait) {
     struct driver_queue *q = sem;
     TEST_ASSERT_NOT_NULL(q);
     TEST_ASSERT_FALSE(q->deleted);
-    if (!q->count && wait && driver_exit_on_wait && worker_alive && !q->mutex) {
-        driver_run_worker();
+    if (!q->count && wait && driver_exit_on_wait && !q->mutex &&
+        worker_for(q)) {
+        run_worker(worker_for(q));
     }
     if (!q->count && wait) {
         TEST_ASSERT_FALSE(q->mutex);
@@ -166,27 +208,23 @@ BaseType_t xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack,
                        void *arg, UBaseType_t priority, TaskHandle_t *created) {
     if (driver_fail_task)
         return pdFAIL;
-    TEST_ASSERT_FALSE(worker_alive);
-    worker = fn;
-    worker_arg = arg;
-    worker_alive = true;
-    *created = &worker;
+    TEST_ASSERT_TRUE(workers_alive() < driver_max_workers);
+    struct driver_worker *w = workers[0].alive ? &workers[1] : &workers[0];
+    *w = (struct driver_worker){fn, arg, true, last_binary};
+    *created = w;
     driver_task_starts++;
     return pdPASS;
 }
-void driver_run_worker(void) {
-    TEST_ASSERT_TRUE(worker_alive);
-    worker(worker_arg);
-    TEST_ASSERT_FALSE(worker_alive);
-}
+void driver_run_worker(void) { run_worker(worker_for(NULL)); }
 void vTaskDelete(TaskHandle_t task) {
     TEST_ASSERT_NULL(task); /* Never force-delete a live worker. */
-    TEST_ASSERT_TRUE(worker_alive);
-    worker_alive = false;
+    TEST_ASSERT_NOT_NULL(running);
+    TEST_ASSERT_TRUE(running->alive);
+    running->alive = false;
     driver_task_exits++;
 }
 void vTaskNotifyGiveFromISR(TaskHandle_t task, BaseType_t *woken) {
-    TEST_ASSERT_TRUE(worker_alive);
+    TEST_ASSERT_TRUE(workers_alive() > 0);
     TEST_ASSERT_NOT_NULL(task);
     driver_notifications++;
 }

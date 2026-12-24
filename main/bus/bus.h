@@ -18,6 +18,7 @@ typedef struct {
     uint32_t bitrate;     /* Bits per second. */
     bool manual_recovery; /* CAN bus-off recovery requires BUS_ON (J2534). */
     bool listen_only;     /* CAN: never drive the bus (no ACK, error frames). */
+    uint32_t data_bitrate; /* CAN FD data phase; 0 keeps the bus classic. */
 } bus_cfg_t;
 
 typedef struct {
@@ -41,7 +42,17 @@ typedef struct {
      * to be flattened into bytes and parsed straight back out again.
      */
     uint32_t id;
+    /*
+     * CAN FD: BUS_FD_* bits, zero for a classic frame. An FD frame has up to
+     * 64 bytes, @c len counts them, and only a bus opened with a data bit rate
+     * carries it.
+     */
+    uint8_t fd;
 } bus_msg_t;
+
+#define BUS_FD_FRAME (1u << 0) /* An FD frame. */
+#define BUS_FD_BRS (1u << 1)   /* Data phase at the data bit rate. */
+#define BUS_FD_ESI (1u << 2)   /* On receive: the sender is error passive. */
 
 /* Receive status flags */
 #define BUS_RX_TX_MSG_TYPE (1u << 0)     /* Loopback of our own transmit. */
@@ -68,6 +79,12 @@ typedef struct {
 #define BUS_TX_CLEAR_RX_QUEUE (1u << 3)
 #define BUS_TX_CHECK_RX                                                        \
     (1u << 4) /* Admit only after newer RX has been processed. */
+
+/* CAN: how long to wait for room behind frames the bus has not taken yet. The
+ * default suits a client with one bus; one serving two cannot let a dead bus
+ * hold up the other. */
+#define BUS_TX_WAIT_SHORT (1u << 5) /* A few frame times, 10 ms. */
+#define BUS_TX_NO_WAIT (1u << 6)
 
 #define BUS_ERR_TIMEOUT (-1)   /* Timeout error */
 #define BUS_ERR_NO_SPACE (-2)  /* Message is longer than the buffer. */
@@ -488,6 +505,7 @@ static inline void bus_msg_init(bus_msg_t *msg, uint8_t *buf, size_t cap) {
     msg->timestamp_us = 0;
     msg->sequence = 0;
     msg->id = 0;
+    msg->fd = 0;
 }
 
 /**
@@ -508,6 +526,7 @@ static inline void bus_msg_tx(bus_msg_t *msg, const uint8_t *data, size_t len,
     msg->timestamp_us = 0;
     msg->sequence = 0;
     msg->id = id;
+    msg->fd = 0;
 }
 
 /** @brief Name for a parameter, for the shell and for logs. NULL if unknown. */

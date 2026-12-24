@@ -20,6 +20,13 @@ typedef void (*usb_cdc_rx_cb_t)(const uint8_t *rx_buf, size_t rx_size);
 void usb_cdc_setup(void);
 void usb_cdc_teardown(void);
 void usb_cdc_rx_set_callback(int itf, usb_cdc_rx_cb_t callback);
+/*
+ * Take from the host only as many bytes as @p room says the callback has room
+ * for. The rest waits in the USB FIFO, and once that is full the host waits.
+ * Call usb_cdc_rx_resume() when there is room again.
+ */
+void usb_cdc_rx_set_room(int itf, size_t (*room)(void));
+void usb_cdc_rx_resume(int itf);
 void usb_cdc_set_line_callback(usb_cdc_line_cb_t callback);
 int usb_cdc_tx_write(int itf, const void *buf, uint32_t length);
 void usb_cdc_tx_flush(int itf);

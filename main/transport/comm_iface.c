@@ -21,6 +21,7 @@ typedef struct {
     uint32_t rx_dropped;       /* Chunks lost to a full rx_stream */
     uint32_t rx_discarded;     /* Bytes dropped when a client went away */
     size_t rx_pending;         /* Received and not yet read */
+    size_t rx_size;            /* Capacity of rx_stream */
     bool muted;                /* Client gone; nothing may be written yet */
 } port_t;
 
@@ -96,6 +97,7 @@ comm_port_id_t comm_port_register(const char *name, const comm_port_ops_t *ops,
         port->rx_dropped = 0;
         port->rx_discarded = 0;
         port->rx_pending = 0;
+        port->rx_size = rx_buf_size;
         port->muted = false;
         copy_name(port->name, name);
     }
@@ -184,15 +186,37 @@ size_t comm_port_read(comm_port_id_t port_id, uint8_t *buf, size_t length,
     memcpy(buf, item, size);
     vRingbufferReturnItem(stream, item);
 
+    void (*resume)(void) = NULL;
     LOCK();
     if (port_valid(port_id)) {
         port_t *port = &g_comm.ports[port_id];
 
         port->rx_pending -= size < port->rx_pending ? size : port->rx_pending;
+        resume = port->ops.rx_resume;
+    }
+    UNLOCK();
+    if (resume)
+        resume();
+
+    return size;
+}
+
+size_t comm_port_rx_room(comm_port_id_t port_id) {
+    size_t room = 0;
+
+    if (!g_comm.initialized) {
+        return 0;
+    }
+
+    LOCK();
+    if (port_valid(port_id)) {
+        const port_t *port = &g_comm.ports[port_id];
+
+        room = port->rx_size - port->rx_pending;
     }
     UNLOCK();
 
-    return size;
+    return room;
 }
 
 size_t comm_port_rx_pending(comm_port_id_t port_id) {
@@ -249,7 +273,20 @@ void comm_port_client_gone(comm_port_id_t port_id) {
     port->rx_discarded += dropped;
     port->rx_pending = 0;
     port->muted = true;
+    void (*resume)(void) = port->ops.rx_resume;
     UNLOCK();
+
+    if (resume) {
+        /* What the transport held back was this client's too. */
+        resume();
+        LOCK();
+        uint32_t held = rx_stream_drain(port->rx_stream);
+        port->rx_discarded += held;
+        port->rx_pending = 0;
+        UNLOCK();
+        dropped += held;
+        resume(); /* nobody reads until the next client: leave none waiting */
+    }
 
     if (dropped) {
         ESP_LOGI(TAG,

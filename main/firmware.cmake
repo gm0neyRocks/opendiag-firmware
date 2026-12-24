@@ -12,6 +12,7 @@ set(OPENDIAG_FW_DIRS
     frontend
     frontend/elm327
     frontend/slcan
+    frontend/gvret
     frontend/j2534
     bus
     bus/can

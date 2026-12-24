@@ -14,6 +14,7 @@
 #include "board_features.h"
 #include "can_xfer.h"
 #include "common.h"
+#include "gvret.h"
 #include "isotp.h"
 #include "j1850_pwm.h"
 #include "j1850_vpw.h"
@@ -3347,6 +3348,15 @@ static void elm327_fe_feed(const uint8_t *data, size_t len) {
     elm327_ctx_t *e = &g_elm327;
 
     for (size_t i = 0; i < len; i++) {
+        /* A GVRET client (SavvyCAN) opens with this byte, which no ELM327
+         * command contains, and expects to be answered straight away. */
+        if (data[i] == GVRET_BINARY_MODE && e->line.cmdidx == 0) {
+            const vif_frontend_t *gvret = vif_frontend_find("gvret");
+            if (gvret && len - i <= VIF_HANDOVER_MAX) {
+                vif_link_handover(gvret, &data[i], len - i);
+                return;
+            }
+        }
         elm327_feed_byte(e, (char)data[i]);
 
         /* Reset and frontend selection discard commands pipelined in the

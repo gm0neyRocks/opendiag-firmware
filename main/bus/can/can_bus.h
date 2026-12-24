@@ -13,16 +13,17 @@ esp_err_t can_bus_setup(int baud_rate);
 /** Failure retains resources; retry teardown before setup. */
 esp_err_t can_bus_teardown(void);
 /**
- * Route the next CAN open to the OBD socket (pins 6/14, false) or to the
- * second CAN port (true). A second port that shares the TWAI controller (the
- * AUX_CAN header J3) always opens listen-only; one with its own controller
- * (OPENDIAG_HAS_CAN1_MCP251XFD) opens as asked. Refused with
- * ESP_ERR_INVALID_STATE while a bus is open, and ESP_ERR_NOT_SUPPORTED on a
- * board with one port. Not kept across a reset.
+ * Route the TWAI controller's next open to the OBD socket (pins 6/14, false)
+ * or to a second transceiver on it (the AUX_CAN header J3, true), which always
+ * opens listen-only. Refused with ESP_ERR_INVALID_STATE while the bus is open,
+ * and ESP_ERR_NOT_SUPPORTED on a board without one. Not kept across a reset.
+ * A CAN1 with its own controller is a bus of its own instead: can1_bus_ops.
+ * Callers above vif use vif_can_use_aux(), which covers both.
  */
 esp_err_t can_bus_use_aux(bool aux);
 bool can_bus_aux(void);
-/** Take a CAN controller outside this chip off its bus, whatever state a crash
+/** Hold CAN0's transmit pad recessive where the board has no silent input, and
+ * take a CAN controller outside this chip off its bus, whatever state a crash
  * left it in. Call once at start, before any bus is opened. */
 void can_bus_quiet(void);
 int can_send(const struct can_frame *frame);
@@ -35,3 +36,7 @@ int can_receive(struct can_frame *frame, TickType_t ticks_to_wait);
  * that apply it.
  */
 extern const bus_ops_t can_bus_ops;
+
+/** The second port, on a board with OPENDIAG_HAS_CAN1_MCP251XFD. Independent of
+ * can_bus_ops: both can be open at once, and this one carries CAN FD. */
+extern const bus_ops_t can1_bus_ops;

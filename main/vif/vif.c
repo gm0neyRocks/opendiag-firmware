@@ -53,6 +53,7 @@ typedef enum {
     VIF_RES_CAN = 0,
     VIF_RES_KLINE,
     VIF_RES_J1850,
+    VIF_RES_CAN1,
     VIF_RES_COUNT,
 } vif_res_t;
 
@@ -83,10 +84,15 @@ static struct {
         bool open;
         bool l_line_reserved;
         uint32_t bitrate;
+        uint32_t data_bitrate;
         bool listen_only;
         vif_owner_t owner;
         bus_tx_worker_t *tx_worker;
     } claim[VIF_RES_COUNT];
+
+    /* VIF_BUS_CAN means CAN1. Changes only while nobody holds VIF_BUS_CAN, so
+     * a claim keeps its meaning for as long as it lives. */
+    bool can_aux;
 
     /* SAE J2534: one high side and one low side driver at a time. -1 when the
      * driver is idle; the owner says who may switch it off. */
@@ -110,6 +116,11 @@ static struct {
         /* Set under the lock, consumed by the link task, and read outside the
          * lock on the way in - see vif_link_service(). */
         volatile bool fe_switch;
+
+        /* Input for the front-end being switched to. Link task only. */
+        const vif_frontend_t *handover_fe;
+        uint8_t handover[VIF_HANDOVER_MAX];
+        size_t handover_len;
 
         /* What the link goes back to when its client detaches. */
         const vif_frontend_t *fe_default;
@@ -161,9 +172,15 @@ const char *vif_owner_name(vif_owner_t owner) {
  * fifth bus is one line here and nothing at all above.
  */
 static const bus_ops_t *bus_for(vif_bus_t bus) {
+    if (bus == VIF_BUS_CAN)
+        bus = g.can_aux ? VIF_BUS_CAN1 : VIF_BUS_CAN0;
     switch (bus) {
-    case VIF_BUS_CAN:
+    case VIF_BUS_CAN0:
         return &can_bus_ops;
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+    case VIF_BUS_CAN1:
+        return &can1_bus_ops;
+#endif
 #if OPENDIAG_HAS_KLINE
     case VIF_BUS_KLINE:
         return &kline_bus_ops;
@@ -205,7 +222,13 @@ static bool on_owner_thread(vif_owner_t owner) {
 static vif_res_t bus_group(vif_bus_t bus) {
     switch (bus) {
     case VIF_BUS_CAN:
+        return g.can_aux ? VIF_RES_CAN1 : VIF_RES_CAN;
+    case VIF_BUS_CAN0:
         return VIF_RES_CAN;
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+    case VIF_BUS_CAN1:
+        return VIF_RES_CAN1;
+#endif
     case VIF_BUS_KLINE:
         return VIF_RES_KLINE;
     case VIF_BUS_J1850_PWM:
@@ -219,7 +242,11 @@ static vif_res_t bus_group(vif_bus_t bus) {
 const char *vif_bus_name(vif_bus_t bus) {
     switch (bus) {
     case VIF_BUS_CAN:
+        return g.can_aux ? "CAN1" : "CAN";
+    case VIF_BUS_CAN0:
         return "CAN";
+    case VIF_BUS_CAN1:
+        return "CAN1";
     case VIF_BUS_KLINE:
         return "K-Line";
     case VIF_BUS_J1850_PWM:
@@ -396,8 +423,13 @@ static bool link_apply_frontend(const vif_frontend_t *fe) {
     }
 
     if (!fe || frontend_start(fe)) {
+        if (fe && fe == g.link.handover_fe && fe->feed) {
+            fe->feed(g.link.handover, g.link.handover_len);
+        }
+        g.link.handover_fe = NULL;
         return true;
     }
+    g.link.handover_fe = NULL;
 
     ESP_LOGE(TAG, "link: front-end %s refused to start", fe->name);
 
@@ -634,6 +666,16 @@ void vif_link_set_frontend(const vif_frontend_t *fe) {
     link_wake();
 }
 
+void vif_link_handover(const vif_frontend_t *fe, const uint8_t *data,
+                       size_t len) {
+    if (!on_owner_thread(VIF_OWNER_LINK) || !fe || len > VIF_HANDOVER_MAX)
+        return;
+    memcpy(g.link.handover, data, len);
+    g.link.handover_len = len;
+    g.link.handover_fe = fe;
+    vif_link_set_frontend(fe);
+}
+
 comm_port_id_t vif_link_port(void) { return g.link.port; }
 
 void vif_link_set_port(comm_port_id_t port) {
@@ -707,6 +749,7 @@ void vif_bus_info(vif_bus_claim_t out[VIF_BUS_GROUPS]) {
     for (int i = 0; i < VIF_RES_COUNT; i++) {
         out[i].bus = g.claim[i].bus;
         out[i].bitrate = g.claim[i].bitrate;
+        out[i].data_bitrate = g.claim[i].data_bitrate;
         out[i].listen_only = g.claim[i].listen_only;
         out[i].owner = g.claim[i].owner;
     }
@@ -793,6 +836,31 @@ bool vif_shell_service(void) { return vif_owner_service(VIF_OWNER_SHELL); }
  * Buses
  * ------------------------------------------------------------------ */
 
+esp_err_t vif_can_use_aux(bool aux) {
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+    LOCK();
+    for (int i = 0; i < VIF_RES_COUNT; i++) {
+        if (g.claim[i].bus == VIF_BUS_CAN) {
+            UNLOCK();
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    g.can_aux = aux;
+    UNLOCK();
+    return ESP_OK;
+#else
+    return can_bus_use_aux(aux);
+#endif
+}
+
+bool vif_can_aux(void) {
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+    return g.can_aux;
+#else
+    return can_bus_aux();
+#endif
+}
+
 esp_err_t vif_bus_open(vif_owner_t owner, vif_bus_t bus,
                        const vif_bus_cfg_t *cfg) {
     vif_res_t grp = bus_group(bus);
@@ -807,8 +875,11 @@ esp_err_t vif_bus_open(vif_owner_t owner, vif_bus_t bus,
 
     LOCK();
 
+    /* Again under the lock: VIF_BUS_CAN can change meaning until it is held. */
+    grp = bus_group(bus);
+
     /* Check and reserve together: pin control also takes this lock. */
-    if (bus == VIF_BUS_CAN &&
+    if (grp == VIF_RES_CAN &&
         (g.hs_pin == HS_OBD_PIN_6 || g.hs_pin == HS_OBD_PIN_14)) {
         UNLOCK();
         return ESP_ERR_INVALID_STATE;
@@ -842,6 +913,7 @@ esp_err_t vif_bus_open(vif_owner_t owner, vif_bus_t bus,
     g.claim[grp].bus = bus;
     g.claim[grp].l_line_reserved = false;
     g.claim[grp].bitrate = cfg ? cfg->bitrate : 0;
+    g.claim[grp].data_bitrate = cfg ? cfg->data_bitrate : 0;
     g.claim[grp].listen_only = cfg && cfg->listen_only;
     g.claim[grp].owner = owner;
     UNLOCK();
@@ -1446,6 +1518,7 @@ esp_err_t vif_init(void) {
     g.hs_pin = -1;
     g.ls_pin = -1;
     g.pins_calibrating = false;
+    g.can_aux = false;
     g.inited = true;
     UNLOCK();
 
@@ -1499,6 +1572,7 @@ void vif_print_debug_info(void) {
     for (int i = 0; i < VIF_RES_COUNT; i++) {
         claim[i].bus = g.claim[i].bus;
         claim[i].bitrate = g.claim[i].bitrate;
+        claim[i].data_bitrate = g.claim[i].data_bitrate;
         claim[i].listen_only = g.claim[i].listen_only;
         claim[i].owner = g.claim[i].owner;
     }
@@ -1535,6 +1609,9 @@ void vif_print_debug_info(void) {
         printf("  %s", vif_bus_name(claim[i].bus));
         if (claim[i].bitrate) {
             printf(" @ %u", (unsigned)claim[i].bitrate);
+        }
+        if (claim[i].data_bitrate) {
+            printf(" / %u FD", (unsigned)claim[i].data_bitrate);
         }
         if (claim[i].listen_only) {
             printf(" listen-only");

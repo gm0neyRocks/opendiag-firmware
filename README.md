@@ -86,9 +86,9 @@ ports, and advertises over BLE as **OpenDIAG**.
 
 | | Purpose |
 | --- | --- |
-| USB CDC 0 | the data link — ELM327 by default, switchable to SLCAN |
+| USB CDC 0 | the data link — ELM327 by default, switchable to SLCAN or GVRET |
 | USB CDC 1 | console and debug shell |
-| BLE UART characteristics | the data link — ELM327 by default, switchable to SLCAN |
+| BLE UART characteristics | the data link — ELM327 by default, switchable to SLCAN or GVRET |
 | BLE control characteristic | the same control commands, for a BLE client |
 
 Both data links start on **ELM327** and go back to it when their client disconnects, so any
@@ -103,6 +103,8 @@ Implemented and working:
   250k/500k)
 - ELM327 over USB CDC port 0 and BLE, independently on each
 - SLCAN (LAWICEL) on either link, for `slcand` and ECU reflashing
+- GVRET for SavvyCAN, on both CAN ports at once where the board has two controllers (LILYGO
+  T-2Can-FD: CAN0 classic, CAN1 CAN FD)
 - Switching a link between the two without dropping its bus or programming voltage
 - Board control: high-side/low-side drivers, boost converter, voltage sense, calibration
 

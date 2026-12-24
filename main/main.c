@@ -14,6 +14,7 @@
 #include "comm_iface.h"
 #include "common.h"
 #include "elm327_at.h"
+#include "gvret.h"
 #include "j2534.h"
 #include "link.h"
 #include "nvs_flash.h"
@@ -39,7 +40,7 @@ comm_port_id_t g_port_usb_cdc0 = COMM_INVALID_PORT_ID;
 comm_port_id_t g_port_ble = COMM_INVALID_PORT_ID;
 
 /** Room for a whole J2534 wire frame, and so for any command line; overflow
- * is dropped, not blocked. */
+ * is dropped, except that USB makes its host wait. */
 #define LINK_RX_BUF 2048
 _Static_assert(LINK_RX_BUF >= J2534_WIRE_FRAME_MAX, "a frame must fit");
 
@@ -58,6 +59,19 @@ static bool port_usb_cdc0_is_connected(void) {
 
 static void usb_cdc0_rx_callback(const uint8_t *rx_buf, size_t rx_size) {
     comm_port_rx(g_port_usb_cdc0, rx_buf, rx_size);
+}
+
+/* While USB has the link, a full buffer makes the host wait: a protocol with no
+ * acknowledgements would otherwise read a hole in its input as commands. With
+ * nobody reading, the host is not left hanging and the excess is dropped. */
+static size_t usb_cdc0_rx_room(void) {
+    return vif_link_port() == g_port_usb_cdc0
+               ? comm_port_rx_room(g_port_usb_cdc0)
+               : SIZE_MAX;
+}
+
+static void port_usb_cdc0_rx_resume(void) {
+    usb_cdc_rx_resume(USB_CDC_INTERFACE_DATA);
 }
 
 /* BLE UART Wrapper */
@@ -81,6 +95,7 @@ static void comm_ports_setup(void) {
         .write = port_usb_cdc0_write,
         .flush = port_usb_cdc0_flush,
         .is_connected = port_usb_cdc0_is_connected,
+        .rx_resume = port_usb_cdc0_rx_resume,
     };
     static const comm_port_ops_t ble_ops = {
         .write = port_ble_write,
@@ -101,6 +116,7 @@ static void comm_ports_setup(void) {
      * none: esp_tusb_init_console() puts a VFS reader on that interface, and
      * two consumers of the same CDC would race for every byte.
      */
+    usb_cdc_rx_set_room(USB_CDC_INTERFACE_DATA, usb_cdc0_rx_room);
     usb_cdc_rx_set_callback(USB_CDC_INTERFACE_DATA, usb_cdc0_rx_callback);
     ble_uart_rx_set_callback(ble_rx_callback);
 }
@@ -302,6 +318,7 @@ static void ble_ctrl_command(const char *cmd, size_t len) {
 static void links_setup(void) {
     elm327_register();
     slcan_register();
+    gvret_register();
     j2534_register();
 
     if (vif_link_start(&elm327_frontend) != ESP_OK) {

@@ -34,6 +34,7 @@ static bool complete_on_poll;
 static int silent, silent1 = -1;
 static twai_onchip_node_config_t last_cfg;
 static twai_event_callbacks_t callbacks;
+static void *callback_ctx;
 static int node_token;
 static bool forced_bus_off;
 static unsigned recover_calls;
@@ -69,6 +70,7 @@ esp_err_t twai_node_register_event_callbacks(twai_node_handle_t node,
                                              void *arg) {
     CALL(REGISTER);
     callbacks = *cb;
+    callback_ctx = arg;
     return ESP_OK;
 }
 esp_err_t twai_node_enable(twai_node_handle_t node) {
@@ -111,7 +113,7 @@ static void complete_oldest_tx(void) {
             --pending_count * sizeof(pending_tx[0]));
     twai_tx_done_event_data_t event = {.is_tx_success = !failed,
                                        .done_tx_frame = frame};
-    callbacks.on_tx_done(NODE, &event, NULL);
+    callbacks.on_tx_done(NODE, &event, callback_ctx);
 }
 /* The frame in the controller and four queued behind it, as configured. */
 #define DRIVER_TX_CAPACITY 5
@@ -235,7 +237,7 @@ TEST(aux_port_uses_can1_pins_and_never_transmits) {
 TEST(can_worker_timeout_retains_resources_until_late_acknowledgement) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
     twai_state_change_event_data_t state = {.new_sta = TWAI_ERROR_BUS_OFF};
-    callbacks.on_state_change(NODE, &state, NULL);
+    callbacks.on_state_change(NODE, &state, callback_ctx);
     TEST_ASSERT_EQUAL_INT(1, driver_notifications);
     driver_exit_on_wait = false;
     TEST_ASSERT_EQUAL_INT(ESP_ERR_TIMEOUT, can_bus_teardown());
@@ -245,11 +247,11 @@ TEST(can_worker_timeout_retains_resources_until_late_acknowledgement) {
     TEST_ASSERT_EQUAL_INT(0, driver_task_exits);
     assert_io_stopped();
 
-    callbacks.on_state_change(NODE, &state, NULL);
+    callbacks.on_state_change(NODE, &state, callback_ctx);
     TEST_ASSERT_EQUAL_INT(1, driver_notifications);
     driver_run_worker();
-    callbacks.on_state_change(NODE, &state, NULL);
-    callbacks.on_rx_done(NODE, NULL, NULL);
+    callbacks.on_state_change(NODE, &state, callback_ctx);
+    callbacks.on_rx_done(NODE, NULL, callback_ctx);
     TEST_ASSERT_EQUAL_INT(1, driver_notifications);
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_teardown());
     TEST_ASSERT_EQUAL_INT(0, driver_live_objects);
@@ -270,9 +272,9 @@ TEST(can_peripheral_failures_retain_queues_and_allow_cleanup_retry) {
         assert_io_stopped();
         if (fail != DELETE)
             TEST_ASSERT_EQUAL_INT(deletes, calls[DELETE]);
-        callbacks.on_rx_done(NODE, NULL, NULL);
+        callbacks.on_rx_done(NODE, NULL, callback_ctx);
         twai_state_change_event_data_t state = {.new_sta = TWAI_ERROR_BUS_OFF};
-        callbacks.on_state_change(NODE, &state, NULL);
+        callbacks.on_state_change(NODE, &state, callback_ctx);
         result[fail] = ESP_OK;
         TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_teardown());
         TEST_ASSERT_EQUAL_INT(disables + (fail == DISABLE ? 2 : 1),
@@ -490,7 +492,7 @@ TEST(arbitration_losses_are_not_counted_as_bus_errors) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
     twai_error_event_data_t event = {.err_flags = {.arb_lost = 1}};
     for (unsigned i = 0; i < 9; i++)
-        callbacks.on_error(NODE, &event, NULL);
+        callbacks.on_error(NODE, &event, callback_ctx);
     const char *stats = printed_stats();
     TEST_ASSERT_NOT_NULL(strstr(stats, "bus_error_count: 0\n"));
     TEST_ASSERT_NOT_NULL(strstr(stats, "arb_lost_count: 9\n"));
@@ -510,7 +512,7 @@ TEST(real_errors_are_counted_even_when_arbitration_is_also_reported) {
     };
     for (unsigned i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
         twai_error_event_data_t event = {.err_flags = flags[i]};
-        callbacks.on_error(NODE, &event, NULL);
+        callbacks.on_error(NODE, &event, callback_ctx);
     }
     const char *stats = printed_stats();
     TEST_ASSERT_NOT_NULL(strstr(stats, "bus_error_count: 7\n"));
@@ -526,9 +528,9 @@ TEST(diagnostic_counters_reset_when_a_new_can_session_opens) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
     twai_error_event_data_t event = {
         .err_flags = {.arb_lost = 1, .ack_err = 1}};
-    callbacks.on_error(NODE, &event, NULL);
+    callbacks.on_error(NODE, &event, callback_ctx);
     twai_tx_done_event_data_t tx_event = {.is_tx_success = false};
-    callbacks.on_tx_done(NODE, &tx_event, NULL);
+    callbacks.on_tx_done(NODE, &tx_event, callback_ctx);
     TEST_ASSERT_NOT_NULL(strstr(printed_stats(), "tx_failed_count: 1\n"));
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_teardown());
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
@@ -546,7 +548,7 @@ TEST(bus_receive_preserves_interrupt_timestamp_and_overflow) {
     twai_rx_done_event_data_t event = {0};
     /* One more than the queue holds. */
     for (unsigned i = 0; i < CAN_RX_QUEUE_LEN + 1; i++)
-        callbacks.on_rx_done(NODE, &event, NULL);
+        callbacks.on_rx_done(NODE, &event, callback_ctx);
     uint8_t data[8];
     bus_msg_t msg;
     bus_msg_init(&msg, data, sizeof(data));
@@ -555,7 +557,7 @@ TEST(bus_receive_preserves_interrupt_timestamp_and_overflow) {
     TEST_ASSERT_EQUAL_INT(123001, msg.timestamp_us);
     TEST_ASSERT_EQUAL_INT(0x123, msg.id);
     TEST_ASSERT_EQUAL_INT(0x55, data[0]);
-    callbacks.on_rx_done(NODE, &event, NULL);
+    callbacks.on_rx_done(NODE, &event, callback_ctx);
     bool overflow = false;
     while (can_bus_ops.recv(&msg, 0) >= 0)
         overflow |= !!(msg.status & BUS_RX_BUFFER_OVERFLOW);
@@ -566,7 +568,7 @@ TEST(the_interrupt_queue_holds_its_configured_depth_and_drops_the_frame_after) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
     twai_rx_done_event_data_t event = {0};
     for (unsigned i = 0; i < CAN_RX_QUEUE_LEN + 5; i++)
-        callbacks.on_rx_done(NODE, &event, NULL);
+        callbacks.on_rx_done(NODE, &event, callback_ctx);
     uint8_t data[8];
     bus_msg_t msg;
     unsigned received = 0;
@@ -585,13 +587,13 @@ TEST(the_queue_reports_its_depth_and_high_water_mark) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
     twai_rx_done_event_data_t event = {0};
     for (unsigned i = 0; i < 40; i++)
-        callbacks.on_rx_done(NODE, &event, NULL);
+        callbacks.on_rx_done(NODE, &event, callback_ctx);
     uint8_t data[8];
     bus_msg_t msg;
     bus_msg_init(&msg, data, sizeof(data));
     while (can_bus_ops.recv(&msg, 0) >= 0)
         ;
-    callbacks.on_rx_done(NODE, &event, NULL);
+    callbacks.on_rx_done(NODE, &event, callback_ctx);
     char want[96];
     snprintf(want, sizeof(want),
              "CAN interrupt queue: %u frames deep, high water 40, dropped 0\n",
@@ -606,7 +608,7 @@ TEST(a_reopened_bus_starts_with_an_empty_queue_so_no_mode_inherits_frames) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
     twai_rx_done_event_data_t event = {0};
     for (unsigned i = 0; i < 20; i++)
-        callbacks.on_rx_done(NODE, &event, NULL);
+        callbacks.on_rx_done(NODE, &event, callback_ctx);
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_teardown());
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
     uint8_t data[8];
@@ -621,7 +623,7 @@ TEST(j2534_bus_off_is_reported_and_bus_on_recovers) {
     forced_bus_off = true;
     twai_state_change_event_data_t event = {.old_sta = TWAI_ERROR_ACTIVE,
                                             .new_sta = TWAI_ERROR_BUS_OFF};
-    callbacks.on_state_change(NODE, &event, NULL);
+    callbacks.on_state_change(NODE, &event, callback_ctx);
     bus_msg_t msg;
     uint8_t data[8];
     bus_msg_init(&msg, data, sizeof(data));
@@ -642,7 +644,7 @@ TEST(bus_off_wakes_the_claim_holder) {
     idf_stub_notify_reset();
     twai_state_change_event_data_t event = {.old_sta = TWAI_ERROR_ACTIVE,
                                             .new_sta = TWAI_ERROR_BUS_OFF};
-    callbacks.on_state_change(NODE, &event, NULL);
+    callbacks.on_state_change(NODE, &event, callback_ctx);
     TEST_ASSERT_TRUE(idf_stub_notified_task() == (TaskHandle_t)&holder);
     bus_listen(can_bus_ops.listener, NULL);
 }
@@ -669,7 +671,7 @@ TEST(controlled_can_timeout_silences_tx_but_retains_rx_resources_until_close) {
 TEST(
     controlled_can_receive_guard_prevents_an_unobserved_frame_being_overtaken) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
-    callbacks.on_rx_done(NODE, NULL, NULL);
+    callbacks.on_rx_done(NODE, NULL, callback_ctx);
     uint8_t data[] = {1};
     bus_msg_t message;
     bus_msg_tx(&message, data, sizeof(data), 0x7e0);

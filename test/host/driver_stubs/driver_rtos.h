@@ -12,6 +12,11 @@ void driver_run_worker(void);
 
 extern int driver_queue_set_waits;
 
+/* Workers that may be alive at once: 1 unless a suite drives two ports. Back to
+ * 1 on driver_rtos_reset(). */
+#define DRIVER_WORKERS 2
+extern int driver_max_workers;
+
 /* Optional script for ulTaskNotifyTake(). When set, the stub returns whatever
  * the hook returns; it may also change test state. When NULL (the default,
  * restored by driver_rtos_reset()) the stub returns 0 after advancing the

@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "usb_cdc.h"
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/ringbuf.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -23,6 +25,8 @@
 
 static volatile bool line_status[USB_CDC_INTERFACE_NUM];
 static usb_cdc_rx_cb_t rx_callback[USB_CDC_INTERFACE_NUM];
+static size_t (*rx_room[USB_CDC_INTERFACE_NUM])(void);
+static SemaphoreHandle_t rx_lock;
 static usb_cdc_line_cb_t line_callback;
 
 enum {
@@ -153,6 +157,55 @@ static void tinyusb_cdc_line_state_cb(int itf, cdcacm_event_t *event) {
     }
 }
 
+/* Bytes were left in the USB FIFO for want of room. */
+static atomic_bool rx_held[USB_CDC_INTERFACE_NUM];
+
+/* Move received bytes on, as far as there is room. Runs in the USB task and in
+ * the reader's; the lock keeps the bytes in order between them. */
+static void rx_pump(int itf) {
+    uint8_t rx_buf[64];
+
+    xSemaphoreTake(rx_lock, portMAX_DELAY);
+    for (;;) {
+        size_t want = sizeof(rx_buf), rx_size = 0;
+        if (rx_room[itf]) {
+            size_t room = rx_room[itf]();
+            if (!room) {
+                /* Say so, then look again: room made in between would find
+                 * nobody waiting for it. */
+                atomic_store(&rx_held[itf], true);
+                room = rx_room[itf]();
+                if (!room)
+                    break;
+                atomic_store(&rx_held[itf], false);
+            }
+            if (room < want)
+                want = room;
+        }
+        esp_err_t ret = tinyusb_cdcacm_read(itf, rx_buf, want, &rx_size);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "CDC RX read error. ret = %d\n", ret);
+            break;
+        }
+        if (!rx_size)
+            break;
+        if (rx_callback[itf])
+            rx_callback[itf](rx_buf, rx_size);
+    }
+    xSemaphoreGive(rx_lock);
+}
+
+void usb_cdc_rx_set_room(int itf, size_t (*room)(void)) {
+    assert(itf < USB_CDC_INTERFACE_NUM);
+    rx_room[itf] = room;
+}
+
+void usb_cdc_rx_resume(int itf) {
+    assert(itf < USB_CDC_INTERFACE_NUM);
+    if (atomic_exchange(&rx_held[itf], false))
+        rx_pump(itf);
+}
+
 /**
  * @brief Invoked when received new data
  *
@@ -160,22 +213,7 @@ static void tinyusb_cdc_line_state_cb(int itf, cdcacm_event_t *event) {
  * interfaces. The `itf` parameter is used to distinguish between the two
  * interfaces.
  */
-static void tinyusb_cdc_rx_cb(int itf, cdcacm_event_t *event) {
-    /* initialization */
-    size_t rx_size = 0;
-    uint8_t rx_buf[64];
-
-    /* read */
-    esp_err_t ret = tinyusb_cdcacm_read(itf, rx_buf, sizeof(rx_buf), &rx_size);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "CDC RX read error. ret = %d\n", ret);
-        return;
-    }
-
-    if (rx_callback[itf]) {
-        rx_callback[itf](rx_buf, rx_size);
-    }
-}
+static void tinyusb_cdc_rx_cb(int itf, cdcacm_event_t *event) { rx_pump(itf); }
 
 void usb_cdc_set_line_callback(usb_cdc_line_cb_t callback) {
     line_callback = callback;
@@ -214,6 +252,9 @@ void usb_cdc_setup(void) {
     } else {
         ESP_LOGW(TAG, "Failed to get MAC address for USB serial number");
     }
+
+    static StaticSemaphore_t rx_lock_storage;
+    rx_lock = xSemaphoreCreateMutexStatic(&rx_lock_storage);
 
     ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
 

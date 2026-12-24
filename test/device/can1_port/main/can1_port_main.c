@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * Bench test: the firmware's own CAN layer (can_bus_ops) on CAN1 of a LILYGO
- * T-2Can-FD, with CAN0 wired to it as the other end.
+ * Bench test: the firmware's own CAN layer on a LILYGO T-2Can-FD with CAN0
+ * wired to CAN1. First CAN1 alone, CAN0 driven directly as the other end; then
+ * both ports through the layer at once; then CAN FD on CAN1 inside the chip,
+ * because CAN0 cannot receive it.
  *
  * THIS TEST TRANSMITS, and jams the bus on purpose to force a bus-off. Never
  * run it connected to a vehicle. It listens first and stops if it hears
@@ -17,6 +19,7 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "esp_twai.h"
+#include "esp_twai_mcp251xfd.h"
 #include "esp_twai_onchip.h"
 #include "bus_tx.h"
 #include "can_bus.h"
@@ -94,12 +97,12 @@ static bool open_can1(uint32_t bitrate, bool listen_only, bool manual) {
     const bus_cfg_t cfg = {.bitrate = bitrate,
                            .listen_only = listen_only,
                            .manual_recovery = manual};
-    esp_err_t err = can_bus_ops.open(&cfg);
+    esp_err_t err = can1_bus_ops.open(&cfg);
     CHECK(err == ESP_OK, "open CAN1: %s", esp_err_to_name(err));
     return err == ESP_OK;
 }
 static void close_can1(const char *when) {
-    esp_err_t err = can_bus_ops.close();
+    esp_err_t err = can1_bus_ops.close();
     CHECK(err == ESP_OK, "close %s: %s", when, esp_err_to_name(err));
 }
 
@@ -120,7 +123,7 @@ static void send_tests(void) {
     next_tx = 0;
     for (int i = 0; i < 200; i++) {
         fill(&m[0], data[0]);
-        int rc = can_bus_ops.send(&m[0], BUS_TX_WAIT_DONE);
+        int rc = can1_bus_ops.send(&m[0], BUS_TX_WAIT_DONE);
         CHECK(rc == 0, "send %d: %d", i, rc);
         if (rc)
             return;
@@ -130,7 +133,7 @@ static void send_tests(void) {
         bus_tx_train_t train;
         for (unsigned i = 0; i < BUS_TX_TRAIN_MAX; i++)
             fill(&m[i], data[i]);
-        int rc = can_bus_ops.send_train(m, BUS_TX_TRAIN_MAX, NULL, &train);
+        int rc = can1_bus_ops.send_train(m, BUS_TX_TRAIN_MAX, NULL, &train);
         CHECK(rc == 0 && train.sent == BUS_TX_TRAIN_MAX,
               "train %d: rc %d, %u sent", t, rc, train.sent);
         if (rc)
@@ -169,7 +172,7 @@ static void receive_test(void) {
         uint8_t data[8];
         uint32_t n;
         bus_msg_t m = {.data = data, .cap = sizeof(data)};
-        int rc = can_bus_ops.recv(&m, pdMS_TO_TICKS(500));
+        int rc = can1_bus_ops.recv(&m, pdMS_TO_TICKS(500));
         if (rc != 8)
             break;
         memcpy(&n, data, 4);
@@ -190,7 +193,7 @@ static void listen_only_test(void) {
         return;
     uint8_t data[8] = {0};
     bus_msg_t m = {.data = data, .len = 8, .id = 0x123};
-    CHECK(can_bus_ops.send(&m, 0) == BUS_ERR_TX_FAILED, "listen-only sent");
+    CHECK(can1_bus_ops.send(&m, 0) == BUS_ERR_TX_FAILED, "listen-only sent");
     peer_start(500000);
     static uint8_t d[8];
     static twai_frame_t f = {.header.id = 0x321, .buffer = d, .buffer_len = 8};
@@ -222,11 +225,11 @@ static void bus_off_test(bool manual) {
     bus_msg_t m;
     next_tx = 0;
     fill(&m, data);
-    CHECK(can_bus_ops.send(&m, 0) == 0, "send before the jam");
+    CHECK(can1_bus_ops.send(&m, 0) == 0, "send before the jam");
     jam(50);
     if (manual) {
         bus_msg_t r = {.data = data, .cap = 8};
-        int rc = can_bus_ops.recv(&r, 0);
+        int rc = can1_bus_ops.recv(&r, 0);
         CHECK(rc == 0 && r.status == BUS_RX_LINK_DOWN,
               "no bus-off reported: rc %d status 0x%x", rc, r.status);
         close_can1("while bus-off");
@@ -238,7 +241,7 @@ static void bus_off_test(bool manual) {
     vTaskDelay(pdMS_TO_TICKS(20));
     unsigned before = peer_rx;
     fill(&m, data);
-    int rc = can_bus_ops.send(&m, BUS_TX_WAIT_DONE);
+    int rc = can1_bus_ops.send(&m, BUS_TX_WAIT_DONE);
     CHECK(rc == 0, "send after bus-off: %d", rc);
     vTaskDelay(pdMS_TO_TICKS(5));
     CHECK(peer_rx > before, "nothing arrived after bus-off");
@@ -253,16 +256,129 @@ static bool quiet(void) {
         return false;
     uint8_t data[8];
     bus_msg_t m = {.data = data, .cap = 8};
-    bool heard = can_bus_ops.recv(&m, pdMS_TO_TICKS(1000)) >= 0;
+    bool heard = can1_bus_ops.recv(&m, pdMS_TO_TICKS(1000)) >= 0;
     close_can1("quiet check");
     CHECK(!heard, "something else is on this bus: not transmitting");
     return !heard;
 }
 
+/* ---- Both ports through the layer, each sending to the other at once ---- */
+
+#define BOTH_FRAMES 3000
+static atomic_uint senders;
+typedef struct {
+    const bus_ops_t *ops;
+    uint32_t id;
+    unsigned refused;
+} sender_t;
+static void port_sender(void *arg) {
+    sender_t *s = arg;
+    for (uint32_t i = 0; i < BOTH_FRAMES; i++) {
+        uint8_t d[8] = {0};
+        memcpy(d, &i, 4);
+        bus_msg_t m = {.data = d, .len = 8, .id = s->id};
+        if (s->ops->send(&m, 0) != 0)
+            s->refused++;
+    }
+    atomic_fetch_sub(&senders, 1);
+    vTaskDelete(NULL);
+}
+static void both_ports_test(uint32_t bitrate) {
+    const bus_cfg_t c0 = {.bitrate = bitrate};
+    const bus_cfg_t c1 = {.bitrate = bitrate, .data_bitrate = 2000000};
+    static sender_t s[2];
+    s[0] = (sender_t){.ops = &can_bus_ops, .id = 0x300};
+    s[1] = (sender_t){.ops = &can1_bus_ops, .id = 0x301};
+    CHECK(can_bus_ops.open(&c0) == ESP_OK, "open CAN0");
+    CHECK(can1_bus_ops.open(&c1) == ESP_OK, "open CAN1 with FD");
+    senders = 2;
+    int64_t t0 = esp_timer_get_time();
+    xTaskCreate(port_sender, "s0", 4096, &s[0], 4, NULL);
+    xTaskCreate(port_sender, "s1", 4096, &s[1], 4, NULL);
+    unsigned got[2] = {0}, bad[2] = {0};
+    int64_t last = esp_timer_get_time();
+    while (esp_timer_get_time() - last < 300000) {
+        bool any = false;
+        for (int p = 0; p < 2; p++) {
+            uint8_t d[64];
+            uint32_t n;
+            bus_msg_t m = {.data = d, .cap = sizeof(d)};
+            while (s[p].ops->recv(&m, 0) == 8) {
+                memcpy(&n, d, 4);
+                bad[p] += n != got[p] || m.id != s[1 - p].id || m.status;
+                got[p]++;
+                any = true;
+            }
+        }
+        if (any)
+            last = esp_timer_get_time();
+        else
+            vTaskDelay(1);
+    }
+    for (int p = 0; p < 2; p++)
+        CHECK(got[p] == BOTH_FRAMES && !bad[p] && !s[p].refused,
+              "CAN%d received %u of %d, %u bad; %u sends refused", p, got[p],
+              BOTH_FRAMES, bad[p], s[p].refused);
+    ESP_LOGI(TAG, "both ports at %" PRIu32 ": %u + %u frames in %" PRId64 " ms",
+             bitrate, got[0], got[1], (last - t0) / 1000);
+    can_print_stat();
+    CHECK(can_bus_ops.close() == ESP_OK, "close CAN0");
+    close_can1("after both ports");
+}
+
+/* ---- CAN FD, inside the controller ---- */
+
+static const uint32_t fd_rates[] = {1000000, 2000000, 4000000, 5000000};
+static bool loopback;
+esp_err_t
+__real_twai_new_node_mcp251xfd(spi_host_device_t host,
+                               const twai_mcp251xfd_node_config_t *cfg,
+                               twai_node_handle_t *node);
+esp_err_t
+__wrap_twai_new_node_mcp251xfd(spi_host_device_t host,
+                               const twai_mcp251xfd_node_config_t *cfg,
+                               twai_node_handle_t *node) {
+    twai_mcp251xfd_node_config_t c = *cfg;
+    c.flags.enable_loopback |= loopback;
+    return __real_twai_new_node_mcp251xfd(host, &c, node);
+}
+static void fd_test(uint32_t data_rate) {
+    static const uint8_t lens[] = {0, 1, 7, 8, 12, 16, 20, 24, 32, 48, 64};
+    const bus_cfg_t cfg = {.bitrate = 500000, .data_bitrate = data_rate};
+    loopback = true;
+    esp_err_t err = can1_bus_ops.open(&cfg);
+    loopback = false;
+    CHECK(err == ESP_OK, "open FD %" PRIu32 ": %s", data_rate,
+          esp_err_to_name(err));
+    if (err != ESP_OK)
+        return;
+    unsigned good = 0, total = 0;
+    for (int round = 0; round < 50; round++) {
+        for (size_t i = 0; i < sizeof(lens); i++, total++) {
+            uint8_t out[64], in[64];
+            for (int b = 0; b < 64; b++)
+                out[b] = (uint8_t)(b * 7 + total);
+            uint8_t fd = BUS_FD_FRAME | (total & 1 ? BUS_FD_BRS : 0);
+            bus_msg_t m = {
+                .data = out, .len = lens[i], .id = 0x400 + i, .fd = fd};
+            if (can1_bus_ops.send(&m, 0) != 0)
+                continue;
+            bus_msg_t r = {.data = in, .cap = sizeof(in)};
+            int rc = can1_bus_ops.recv(&r, pdMS_TO_TICKS(100));
+            good += rc == lens[i] && r.len == lens[i] && r.id == m.id &&
+                    r.fd == fd && !r.status && !memcmp(in, out, lens[i]);
+        }
+    }
+    CHECK(good == total, "FD %" PRIu32 ": %u of %u frames", data_rate, good,
+          total);
+    ESP_LOGI(TAG, "FD at %" PRIu32 ": %u of %u frames, 0 to 64 bytes",
+             data_rate, good, total);
+    close_can1("after FD");
+}
+
 static void bench(void *arg) {
     static const uint32_t rates[] = {500000, 1000000, 250000, 125000};
     can_bus_quiet();
-    ESP_ERROR_CHECK(can_bus_use_aux(true));
     if (quiet()) {
         for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
             ESP_LOGI(TAG, "---- %" PRIu32 " bit/s", rates[i]);
@@ -277,10 +393,10 @@ static void bench(void *arg) {
         listen_only_test();
         bus_off_test(true);
         bus_off_test(false);
-        /* And back to CAN0 through the same layer. */
-        CHECK(can_bus_use_aux(false) == ESP_OK, "back to CAN0");
-        CHECK(can_bus_setup(500000) == ESP_OK, "open CAN0");
-        close_can1("CAN0");
+        both_ports_test(500000);
+        both_ports_test(1000000);
+        for (size_t i = 0; i < sizeof(fd_rates) / sizeof(fd_rates[0]); i++)
+            fd_test(fd_rates[i]);
     }
     printf("\nCAN1 PORT BENCH %s (%d failed checks)\n",
            failures ? "FAIL" : "PASS", failures);

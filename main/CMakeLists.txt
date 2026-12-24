@@ -9,6 +9,7 @@ idf_component_register(SRCS main.c
                             frontend/isotp.c
                             frontend/elm327/elm327_at.c
                             frontend/slcan/slcan.c
+                            frontend/gvret/gvret.c
                             frontend/j2534/j2534.c
                             frontend/j2534/j2534_rx.c
                             frontend/j2534/j2534_scheduler.c

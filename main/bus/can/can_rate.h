@@ -23,3 +23,21 @@ static inline bool can_rate_supported(uint32_t bitrate) {
         return false;
     }
 }
+
+/**
+ * @brief CAN FD data phase bit rates offered.
+ *
+ * Each divides the 40 MHz controller clock exactly. 8 Mbit/s would too, but
+ * the T-2Can-FD's transceiver does not carry it (measured: clean to 5).
+ */
+static inline bool can_data_rate_supported(uint32_t bitrate) {
+    switch (bitrate) {
+    case 1000000:
+    case 2000000:
+    case 4000000:
+    case 5000000:
+        return true;
+    default:
+        return false;
+    }
+}

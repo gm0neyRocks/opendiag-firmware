@@ -26,6 +26,7 @@ static int calls[OP_COUNT];
 static bool node_live, node_enabled;
 static twai_onchip_node_config_t last_cfg;
 static twai_event_callbacks_t callbacks;
+static void *callback_ctx;
 static int node_token;
 #define NODE ((twai_node_handle_t) & node_token)
 
@@ -68,6 +69,7 @@ esp_err_t twai_node_register_event_callbacks(twai_node_handle_t node,
                                              const twai_event_callbacks_t *cb,
                                              void *arg) {
     callbacks = *cb;
+    callback_ctx = arg;
     return ESP_OK;
 }
 esp_err_t twai_node_enable(twai_node_handle_t node) {

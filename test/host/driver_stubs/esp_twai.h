@@ -15,7 +15,7 @@ typedef struct {
     struct {
         uint32_t id;
         uint8_t dlc;
-        bool ide, rtr;
+        bool ide, rtr, fdf, brs, esi;
     } header;
     uint8_t *buffer;
     size_t buffer_len;

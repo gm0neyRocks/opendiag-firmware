@@ -81,6 +81,7 @@ add_library(td_fakes STATIC
     fakes/fake_bus.c
     fakes/fake_bus_tx_worker.c
     fakes/fake_can_bus.c
+    fakes/fake_can1_bus.c
     fakes/fake_gpio.c
     fakes/fake_led.c
     fakes/fake_port.c
@@ -108,6 +109,7 @@ set(ELM327_FW
     ${FW_DIR}/util/timer.c
     ${FW_DIR}/util/utility.c
     ${FW_DIR}/vif/vif.c
+    ${FW_DIR}/frontend/gvret/gvret.c
 )
 
 set(SUITES
@@ -150,6 +152,7 @@ set(SUITES
     test_can_driver_nosilent
     test_can_driver_can1
     test_mcp251xfd
+    test_gvret
 )
 
 set(test_elm327_at_FW      ${ELM327_FW})
@@ -199,6 +202,12 @@ set(test_slcan_FW
     ${FW_DIR}/bus/bus.c
     ${FW_DIR}/frontend/slcan/slcan.c
     ${FW_DIR}/util/utility.c
+    ${FW_DIR}/vif/vif.c
+)
+set(test_gvret_FW
+    ${FW_DIR}/transport/comm_iface.c
+    ${FW_DIR}/bus/bus.c
+    ${FW_DIR}/frontend/gvret/gvret.c
     ${FW_DIR}/vif/vif.c
 )
 set(NANOPB_DIR ${FW_DIR}/../components/nanopb/upstream)
@@ -276,7 +285,7 @@ foreach(suite ${SUITES})
     endif()
 
     # Built against a board whose CAN1 is an MCP251xFD.
-    if(suite STREQUAL "test_can_driver_can1")
+    if(suite STREQUAL "test_can_driver_can1" OR suite STREQUAL "test_gvret")
         target_include_directories(${suite} BEFORE PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/board_can1_mcp251xfd)
     endif()

@@ -188,6 +188,16 @@ esp_err_t can_bus_teardown(void) {
 
 void can_print_stat(void) {}
 
+/* The board under test has a second transceiver on the one controller. */
+static bool aux;
+esp_err_t can_bus_use_aux(bool on) {
+    if (g.up)
+        return ESP_ERR_INVALID_STATE;
+    aux = on;
+    return ESP_OK;
+}
+bool can_bus_aux(void) { return aux; }
+
 int can_send(const struct can_frame *frame) {
     if (!frame) {
         return -1;

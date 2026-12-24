@@ -125,6 +125,27 @@ static void release_bus(void) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, vif_bus_release_all(VIF_OWNER_LINK));
 }
 
+/* The front-end recognised another grammar after the first byte, and hands on
+ * the rest of its chunk; what is still queued follows it. */
+static void hand_over_feed(const uint8_t *data, size_t len) {
+    old_chunks++;
+    vif_link_handover(&new_frontend, data + 1, len - 1);
+}
+
+TEST(a_handover_gives_the_new_frontend_every_byte_after_the_switch) {
+    static const vif_frontend_t handing = {
+        .name = "handing", .feed = hand_over_feed, .stop = old_stop};
+    uint8_t input[65] = {0};
+    vif_link_set_frontend(&handing);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, comm_port_rx(port, input, sizeof(input)));
+    if (setjmp(loop_done) == 0)
+        link_task(NULL);
+    TEST_ASSERT_EQUAL_INT(1, old_chunks);
+    TEST_ASSERT_EQUAL_INT(1, old_stops);
+    TEST_ASSERT_EQUAL_INT(1, new_starts);
+    TEST_ASSERT_EQUAL_INT(64, new_bytes);
+}
+
 static void check_switched(void) {
     TEST_ASSERT_EQUAL_INT(1, old_chunks);
     TEST_ASSERT_EQUAL_INT(1, old_stops);
