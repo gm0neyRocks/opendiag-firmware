@@ -241,6 +241,28 @@ TEST(frames_leave_in_the_order_they_were_queued) {
     TEST_ASSERT_EQUAL_INT(0, dev.stats.tef_resyncs);
 }
 
+/* A sent frame frees its TX slot before its transmit event is read. Refilling
+ * those slots must not push more events than the TEF can hold. */
+TEST(unread_transmit_events_hold_back_new_frames) {
+    bring_up(false, -1, MCP_MODE_CAN2_0);
+    int pushed = 0;
+    for (int i = 0; i < 40; i++) { /* sent at once, never serviced */
+        mcp_frame_t f = frame(i, false, 8);
+        int ret = mcp_tx_push(&dev, &f, NULL);
+        if (ret == MCP_ENOSPC)
+            break;
+        TEST_ASSERT_EQUAL_INT(0, ret);
+        pushed++;
+    }
+    TEST_ASSERT_EQUAL_INT(dev.tef_depth, pushed);
+    drain();
+    TEST_ASSERT_EQUAL_INT(pushed, ntxd);
+    TEST_ASSERT_EQUAL_INT(0, dev.tx_inflight);
+    TEST_ASSERT_EQUAL_INT(0, dev.stats.tef_resyncs);
+    mcp_frame_t f = frame(0x7f, false, 8);
+    TEST_ASSERT_EQUAL_INT(0, mcp_tx_push(&dev, &f, NULL));
+}
+
 TEST(receive_fifo_wraps_without_loss_or_repeats) {
     bring_up(false, -1, MCP_MODE_CAN2_0);
     for (int batch = 0; batch < 10; batch++) {

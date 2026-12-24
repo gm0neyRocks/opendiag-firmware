@@ -452,7 +452,7 @@ static void plan_ram(mcp_dev_t *dev) {
     dev->tx_item = MCP_TXOBJ_HDR + payload;
     dev->rx_item = MCP_RXOBJ_HDR + payload;
     dev->tx_depth = dev->cfg.fd ? 8 : 16;
-    dev->tef_depth = dev->tx_depth; /* one event per frame: never overflows */
+    dev->tef_depth = dev->tx_depth; /* mcp_tx_push() keeps it from overflowing */
     dev->tef_base = 0;
     dev->tx_base = (uint16_t)(dev->tef_depth * MCP_TEFOBJ_SIZE);
     dev->rx_base = (uint16_t)(dev->tx_base + dev->tx_depth * dev->tx_item);
@@ -612,6 +612,8 @@ int mcp_set_filter(mcp_dev_t *dev, uint8_t m, uint32_t id, uint32_t mask,
 /* FIFO control                                                        */
 /* ------------------------------------------------------------------ */
 
+/* Reset one FIFO while the chip is running (not in configuration mode, where
+ * FRESET never clears). */
 static int fifo_reset(mcp_dev_t *dev, uint16_t con_addr) {
     int ret =
         mcp_write_u8(dev, con_addr + 1, (uint8_t)(MCP_FIFOCON_FRESET >> 8));
@@ -644,32 +646,24 @@ static void fail_inflight(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
     }
 }
 
-static int reset_all_fifos(mcp_dev_t *dev) {
-    int ret = fifo_reset(dev, MCP_REG_FIFOCON(MCP_FIFO_TX));
-    if (!ret) {
-        ret = fifo_reset(dev, MCP_REG_FIFOCON(MCP_FIFO_RX));
-    }
-    if (!ret) {
-        ret = fifo_reset(dev, MCP_REG_TEFCON);
-    }
+/* Bring the driver's FIFO indices back to the start. Only valid in
+ * configuration mode, where the chip itself holds every FIFO in reset: FRESET
+ * reads 1 until the chip leaves that mode, so it must not be waited on. */
+static void restart_fifo_indices(mcp_dev_t *dev) {
     dev->tx_head = 0;
     dev->rx_tail = 0;
     dev->tef_tail = 0;
     dev->tef_stall = 0;
     dev->tef_seq_next = dev->tx_seq_next;
-    return ret;
 }
 
 int mcp_start(mcp_dev_t *dev, uint8_t target_mode) {
     if (dev->started) {
         return MCP_EINVAL;
     }
-    int ret = reset_all_fifos(dev);
-    if (ret) {
-        return ret;
-    }
+    restart_fifo_indices(dev);
     dev->target_mode = target_mode;
-    ret = mcp_set_mode(dev, target_mode);
+    int ret = mcp_set_mode(dev, target_mode);
     if (ret) {
         mcp_set_mode(dev, MCP_MODE_CONFIG);
         return ret;
@@ -686,8 +680,8 @@ static int park(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
     service_tef(dev, ev, arg); /* completions that made it out first */
     int ret = request_mode(dev, MCP_MODE_CONFIG, true);
     fail_inflight(dev, ev, arg);
-    int ret2 = reset_all_fifos(dev);
-    return ret ? ret : ret2;
+    restart_fifo_indices(dev);
+    return ret;
 }
 
 int mcp_stop(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
@@ -748,6 +742,12 @@ int mcp_tx_push(mcp_dev_t *dev, const mcp_frame_t *frame, uint32_t *seq_out) {
         return MCP_EINVAL;
     }
     uint8_t len = frame->rtr ? 0 : mcp_dlc_to_len(frame->dlc);
+
+    /* A sent frame frees its TX slot before its transmit event is read, so
+     * room in the TX FIFO is not enough: the event needs a TEF slot too. */
+    if (dev->tx_inflight >= dev->tef_depth) {
+        return MCP_ENOSPC;
+    }
 
     uint8_t sta_ua[8];
     int ret = mcp_read(dev, MCP_REG_FIFOSTA(MCP_FIFO_TX), sta_ua, 8);

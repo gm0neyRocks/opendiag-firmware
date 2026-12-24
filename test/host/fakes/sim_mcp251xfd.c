@@ -29,6 +29,12 @@ static uint8_t opmod(sim_mcp_t *s) {
     return (uint8_t)MCP_FIELD_GET(MCP_CON_OPMOD_MASK, sfr32(s, MCP_REG_CON));
 }
 
+static void fifo_clear(sim_fifo_t *f) {
+    f->head = f->tail = f->count = 0;
+    f->sticky = 0;
+    f->txreq = false;
+}
+
 static void set_opmod(sim_mcp_t *s, uint8_t mode) {
     uint32_t con = sfr32(s, MCP_REG_CON);
     uint8_t old = (uint8_t)MCP_FIELD_GET(MCP_CON_OPMOD_MASK, con);
@@ -38,17 +44,18 @@ static void set_opmod(sim_mcp_t *s, uint8_t mode) {
     if (old != mode) {
         sfr_set32(s, MCP_REG_INT, sfr32(s, MCP_REG_INT) | MCP_INT_MODIF);
     }
+    if (mode == MCP_MODE_CONFIG) {
+        // Configuration mode holds every FIFO in reset.
+        for (int n = 0; n < 32; n++) {
+            fifo_clear(&s->fifo[n]);
+        }
+        fifo_clear(&s->tef);
+    }
 }
 
 static uint8_t payload_of(uint32_t con) {
     static const uint8_t pl[8] = {8, 12, 16, 20, 24, 32, 48, 64};
     return pl[MCP_FIELD_GET(MCP_FIFOCON_PLSIZE_MASK, con)];
-}
-
-static void fifo_clear(sim_fifo_t *f) {
-    f->head = f->tail = f->count = 0;
-    f->sticky = 0;
-    f->txreq = false;
 }
 
 // RAM allocation: TEF, TXQ, then FIFO 1..31 in order.
@@ -308,6 +315,10 @@ static int fifo_of_sta_byte0(uint16_t a) {
 }
 
 static void refresh(sim_mcp_t *s) {
+    // FRESET stays set for as long as the chip is in configuration mode, and
+    // reads 0 otherwise (seen on an MCP2518FD).
+    uint8_t freset =
+        opmod(s) == MCP_MODE_CONFIG ? (uint8_t)(MCP_FIFOCON_FRESET >> 8) : 0;
     uint32_t intr = sfr32(s, MCP_REG_INT);
     intr &= ~(MCP_INT_RXIF | MCP_INT_TXIF | MCP_INT_TEFIF | MCP_INT_TXATIF |
               MCP_INT_RXOVIF | MCP_INT_ECCIF);
@@ -327,9 +338,9 @@ static void refresh(sim_mcp_t *s) {
                       (uint32_t)(q->base + idx * q->item));
         }
         sfr_set32(s, MCP_REG_FIFOSTA(n), sta);
-        // FIFOCON byte 1: UINC and FRESET read 0, TXREQ reads pending
+        // FIFOCON byte 1: UINC reads 0, TXREQ reads pending
         s->sfr[MCP_REG_FIFOCON(n) + 1] =
-            q->txreq ? (uint8_t)(MCP_FIFOCON_TXREQ >> 8) : 0;
+            freset | (q->txreq ? (uint8_t)(MCP_FIFOCON_TXREQ >> 8) : 0);
         if (!tx && q->count && (fc & MCP_FIFOCON_TFNRFNIE)) {
             intr |= MCP_INT_RXIF;
         }
@@ -350,7 +361,7 @@ static void refresh(sim_mcp_t *s) {
     sfr_set32(s, MCP_REG_TEFSTA, tefsta);
     sfr_set32(s, MCP_REG_TEFUA,
               (uint32_t)(s->tef.base + s->tef.tail * s->tef.item));
-    s->sfr[MCP_REG_TEFCON + 1] = 0;
+    s->sfr[MCP_REG_TEFCON + 1] = freset;
     uint32_t ecc = rd32(&s->spec[MCP_REG_ECCSTAT - 0xe00]);
     if (ecc & (MCP_ECCSTAT_SECIF | MCP_ECCSTAT_DEDIF)) {
         intr |= MCP_INT_ECCIF;

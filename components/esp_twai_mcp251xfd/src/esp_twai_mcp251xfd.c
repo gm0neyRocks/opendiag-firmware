@@ -341,8 +341,10 @@ static void worker(void *arg) {
         bool stuck = false;
         lock(ctx);
         if (atomic_load(&ctx->enabled)) {
-            int pass = 0;
+            int idle_passes = 0; /* INT# low, but no frame moved */
             for (;;) {
+                uint32_t rx_before = ctx->dev.stats.rx_frames;
+                uint32_t tef_before = ctx->dev.tef_seq_next;
                 int ret = mcp_service(&ctx->dev, &core_events, ctx);
                 if (ret < 0) {
                     ESP_LOGW(TAG, "service failed (%d)", ret);
@@ -351,7 +353,12 @@ static void worker(void *arg) {
                 if (ret <= 0 && gpio_get_level(ctx->int_gpio)) {
                     break; /* INT# released: the next event is a new edge */
                 }
-                if (++pass >= SERVICE_PASSES) {
+                if (ctx->dev.stats.rx_frames != rx_before ||
+                    ctx->dev.tef_seq_next != tef_before) {
+                    /* A busy bus, not a stuck line. Backing off here would
+                     * overflow the receive FIFO within a tick. */
+                    idle_passes = 0;
+                } else if (++idle_passes >= SERVICE_PASSES) {
                     stuck = true;
                     break;
                 }
