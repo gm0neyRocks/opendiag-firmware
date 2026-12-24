@@ -17,9 +17,10 @@
  *  - A TX FIFO (not the priority-ordered TXQ) keeps frames in the order they
  *    were queued. Each frame carries a running sequence number that comes
  *    back in its transmit event, which detects stale TEF objects.
- *  - FIFOCI is never used (erratum: it can be wrong). Objects are read one
- *    at a time from the user address, and the driver checks that address
- *    against its own tail index.
+ *  - FIFOCI is never used (erratum: it can be wrong). A receive batch is
+ *    sized from the half-full flag instead, starts at the user address,
+ *    which the driver checks against its own tail index, and ends at any
+ *    object whose timestamp runs backwards.
  *  - ECC is enabled with single and double error interrupts (erratum: the
  *    single error correction is not reliable; both are counted).
  *  - A bus-off chip is parked in configuration mode (the MCP251xFD would
@@ -32,8 +33,10 @@
 
 #include "mcp251xfd_regs.h"
 
-/* Largest data payload of one SPI transaction: a full TX/RX object. */
-#define MCP_XFER_MAX_DATA ((MCP_SPI_BUF_SIZE - 5) & ~3U)
+/* Largest data payload of one SPI transaction. The CRC length byte counts
+ * words in RAM but bytes in registers. */
+#define MCP_XFER_MAX_RAM MCP_RX_BATCH_BYTES
+#define MCP_XFER_MAX_REG 128U
 
 #define MCP_MODE_POLL_TRIES 200
 #define MCP_MODE_POLL_US 1000
@@ -86,13 +89,15 @@ static inline void delay_us(mcp_dev_t *dev, uint32_t us) {
     }
 }
 
+/* One nibble at a time: the CRC runs over every byte on the SPI bus. */
 uint16_t mcp_crc16(uint16_t crc, const uint8_t *data, size_t len) {
+    static const uint16_t table[16] = {
+        0x0000, 0x8005, 0x800f, 0x000a, 0x801b, 0x001e, 0x0014, 0x8011,
+        0x8033, 0x0036, 0x003c, 0x8039, 0x0028, 0x802d, 0x8027, 0x0022};
     while (len--) {
-        crc ^= (uint16_t)(*data++) << 8;
-        for (int i = 0; i < 8; i++) {
-            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ MCP_CRC_POLY)
-                                 : (uint16_t)(crc << 1);
-        }
+        uint8_t b = *data++;
+        crc = (uint16_t)((crc << 4) ^ table[(crc >> 12) ^ (b >> 4)]);
+        crc = (uint16_t)((crc << 4) ^ table[(crc >> 12) ^ (b & 0x0f)]);
     }
     return crc;
 }
@@ -134,12 +139,14 @@ static int read_chunk(mcp_dev_t *dev, uint16_t addr, uint8_t *out, size_t len) {
 }
 
 int mcp_read(mcp_dev_t *dev, uint16_t addr, void *out, size_t len) {
+    const size_t max =
+        addr_in_ram(addr) ? MCP_XFER_MAX_RAM : MCP_XFER_MAX_REG;
     uint8_t *p = out;
     if (addr_in_ram(addr) && ((addr | len) & 3)) {
         return MCP_EINVAL;
     }
     while (len) {
-        size_t n = len > MCP_XFER_MAX_DATA ? MCP_XFER_MAX_DATA : len;
+        size_t n = len > max ? max : len;
         int ret = read_chunk(dev, addr, p, n);
         if (ret) {
             return ret;
@@ -174,6 +181,8 @@ static int write_chunk(mcp_dev_t *dev, uint16_t addr, const uint8_t *in,
 }
 
 int mcp_write(mcp_dev_t *dev, uint16_t addr, const void *in, size_t len) {
+    const size_t max =
+        addr_in_ram(addr) ? MCP_XFER_MAX_RAM : MCP_XFER_MAX_REG;
     const uint8_t *p = in;
     if (addr_in_ram(addr) && ((addr | len) & 3)) {
         return MCP_EINVAL;
@@ -182,7 +191,7 @@ int mcp_write(mcp_dev_t *dev, uint16_t addr, const void *in, size_t len) {
         return write_safe_u8(dev, addr, *p);
     }
     while (len) {
-        size_t n = len > MCP_XFER_MAX_DATA ? MCP_XFER_MAX_DATA : len;
+        size_t n = len > max ? max : len;
         int ret = write_chunk(dev, addr, p, n);
         if (ret) {
             return ret;
@@ -652,6 +661,7 @@ static void fail_inflight(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
 static void restart_fifo_indices(mcp_dev_t *dev) {
     dev->tx_head = 0;
     dev->rx_tail = 0;
+    dev->rx_released = 0;
     dev->tef_tail = 0;
     dev->tef_stall = 0;
     dev->tef_seq_next = dev->tx_seq_next;
@@ -848,9 +858,46 @@ static int uinc(mcp_dev_t *dev, uint16_t con_addr) {
     return mcp_write_u8(dev, con_addr + 1, (uint8_t)(MCP_FIFOCON_UINC >> 8));
 }
 
+static void decode_rx(const mcp_dev_t *dev, const uint8_t *obj,
+                      mcp_frame_t *f) {
+    uint32_t flags = get_le32(&obj[4]);
+    f->ide = (flags & MCP_OBJ_FLAGS_IDE) != 0;
+    f->rtr = (flags & MCP_OBJ_FLAGS_RTR) != 0;
+    f->fdf = (flags & MCP_OBJ_FLAGS_FDF) != 0;
+    f->brs = (flags & MCP_OBJ_FLAGS_BRS) != 0;
+    f->esi = (flags & MCP_OBJ_FLAGS_ESI) != 0;
+    f->dlc = (uint8_t)MCP_FIELD_GET(MCP_OBJ_FLAGS_DLC_MASK, flags);
+    f->id = decode_id(get_le32(&obj[0]), f->ide);
+    f->timestamp = get_le32(&obj[8]);
+    f->len = f->rtr ? 0 : mcp_dlc_to_len(f->dlc);
+    if (!f->fdf && f->len > 8) {
+        f->len = 8; /* classic DLC 9..15 still means 8 bytes */
+    }
+    if (f->len > dev->rx_item - MCP_RXOBJ_HDR) {
+        f->len = (uint8_t)(dev->rx_item - MCP_RXOBJ_HDR);
+    }
+    memcpy(f->data, &obj[MCP_RXOBJ_HDR], f->len);
+}
+
+/* How many objects, starting at rx_tail, one SPI read may take. FIFOCI would
+ * give the exact count but cannot be trusted (erratum), so go by the flags:
+ * half full means at least half the depth is waiting. */
+static uint8_t rx_batch(const mcp_dev_t *dev, uint32_t sta) {
+    uint8_t n = 1;
+    if (sta & MCP_FIFOSTA_TFHRFHIF) {
+        n = dev->rx_depth / 2;
+        if (n > MCP_RX_BATCH_BYTES / dev->rx_item) {
+            n = (uint8_t)(MCP_RX_BATCH_BYTES / dev->rx_item);
+        }
+        if (n > dev->rx_depth - dev->rx_tail) {
+            n = (uint8_t)(dev->rx_depth - dev->rx_tail); /* up to the wrap */
+        }
+    }
+    return n;
+}
+
 static int service_rx(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
     const uint16_t con = MCP_REG_FIFOCON(MCP_FIFO_RX);
-    bool consumed = false;
     for (int guard = 0; guard < 2 * dev->rx_depth + 2; guard++) {
         uint8_t sta_ua[8];
         int ret = mcp_read(dev, MCP_REG_FIFOSTA(MCP_FIFO_RX), sta_ua, 8);
@@ -864,6 +911,7 @@ static int service_rx(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
             mcp_write_u8(dev, MCP_REG_FIFOSTA(MCP_FIFO_RX), 0);
         }
         if (!(sta & MCP_FIFOSTA_TFNRFNIF)) {
+            dev->rx_released = 0;
             return MCP_OK;
         }
         if (ua < dev->rx_base ||
@@ -872,53 +920,62 @@ static int service_rx(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
             return MCP_EIO;
         }
         uint8_t idx = (uint8_t)((ua - dev->rx_base) / dev->rx_item);
-        uint8_t prev =
-            (uint8_t)((dev->rx_tail + dev->rx_depth - 1) % dev->rx_depth);
-        if (consumed && idx == prev) {
-            /* Our UINC was refused (WRITE_SAFE CRC): the object is the one
-             * just delivered. Release it again instead of repeating it. */
-            dev->stats.uinc_retries++;
-            uinc(dev, con);
+        uint8_t behind =
+            (uint8_t)((dev->rx_tail + dev->rx_depth - idx) % dev->rx_depth);
+        if (behind && behind <= dev->rx_released) {
+            /* That many UINCs were refused (WRITE_SAFE CRC): the objects
+             * are ones already delivered. Release them again instead of
+             * repeating them. */
+            dev->stats.uinc_retries += behind;
+            for (uint8_t i = 0; i < behind; i++) {
+                ret = uinc(dev, con);
+                if (ret) {
+                    return ret;
+                }
+            }
+            dev->rx_released = behind;
             continue;
         }
-        if (idx != dev->rx_tail) {
+        dev->rx_released = 0;
+        if (behind) {
             dev->stats.rx_tail_resyncs++;
             dev->rx_tail = idx;
         }
 
-        uint8_t obj[MCP_RXOBJ_HDR + MCP_MAX_PAYLOAD];
-        ret = mcp_read(dev, (uint16_t)(MCP_RAM_START + ua), obj, dev->rx_item);
+        uint8_t batch = rx_batch(dev, sta);
+        ret = mcp_read(dev, (uint16_t)(MCP_RAM_START + ua), dev->rxobjs,
+                       (size_t)batch * dev->rx_item);
         if (ret) {
             return ret;
         }
-        uint32_t flags = get_le32(&obj[4]);
-        mcp_frame_t f;
-        f.ide = (flags & MCP_OBJ_FLAGS_IDE) != 0;
-        f.rtr = (flags & MCP_OBJ_FLAGS_RTR) != 0;
-        f.fdf = (flags & MCP_OBJ_FLAGS_FDF) != 0;
-        f.brs = (flags & MCP_OBJ_FLAGS_BRS) != 0;
-        f.esi = (flags & MCP_OBJ_FLAGS_ESI) != 0;
-        f.dlc = (uint8_t)MCP_FIELD_GET(MCP_OBJ_FLAGS_DLC_MASK, flags);
-        f.id = decode_id(get_le32(&obj[0]), f.ide);
-        f.timestamp = get_le32(&obj[8]);
-        f.len = f.rtr ? 0 : mcp_dlc_to_len(f.dlc);
-        if (!f.fdf && f.len > 8) {
-            f.len = 8; /* classic DLC 9..15 still means 8 bytes */
+        /* Release the objects before delivering them: the callbacks take
+         * time, and the chip may need the room. */
+        uint32_t last = get_le32(&dev->rxobjs[8]);
+        uint8_t good = 0;
+        while (good < batch) {
+            uint32_t ts = get_le32(&dev->rxobjs[good * dev->rx_item + 8]);
+            if ((int32_t)(ts - last) < 0) {
+                break; /* older than its predecessor: not written yet */
+            }
+            last = ts;
+            ret = uinc(dev, con);
+            if (ret) {
+                break;
+            }
+            good++;
+            dev->rx_released++;
+            dev->rx_tail = (uint8_t)((dev->rx_tail + 1) % dev->rx_depth);
         }
-        if (f.len > dev->rx_item - MCP_RXOBJ_HDR) {
-            f.len = (uint8_t)(dev->rx_item - MCP_RXOBJ_HDR);
+        for (uint8_t i = 0; i < good; i++) {
+            mcp_frame_t f;
+            decode_rx(dev, &dev->rxobjs[i * dev->rx_item], &f);
+            dev->stats.rx_frames++;
+            if (ev && ev->on_rx) {
+                ev->on_rx(arg, &f);
+            }
         }
-        memcpy(f.data, &obj[MCP_RXOBJ_HDR], f.len);
-
-        ret = uinc(dev, con);
         if (ret) {
             return ret;
-        }
-        dev->rx_tail = (uint8_t)((dev->rx_tail + 1) % dev->rx_depth);
-        consumed = true;
-        dev->stats.rx_frames++;
-        if (ev && ev->on_rx) {
-            ev->on_rx(arg, &f);
         }
     }
     return MCP_OK;

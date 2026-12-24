@@ -24,7 +24,7 @@ Requires ESP-IDF 6.0 or later. Apache-2.0.
 | SPI clock limit, 0.85 × SYSCLK / 2 | 16 MHz by default with a 40 MHz crystal. Faster settings are refused. |
 | MAB under/overflow from SPI gaps (SERRIF) | Each object goes in one DMA transaction. A system error is counted and the mode is restored. |
 | ECC single-error correction unreliable | ECC is on, with single and double error interrupts. Both are counted. RAM is zeroed at init. |
-| FIFOCI can be wrong | Not used. Objects are read one at a time at the user address, which is checked against the driver's own tail index. |
+| FIFOCI can be wrong | Not used. A receive batch is sized from the half-full flag, starts at the user address, which is checked against the driver's own tail index, and stops at a timestamp that runs backwards. |
 | TEF object flagged before it is written | Every frame carries a running sequence number. A stale event is retried, never reported as the wrong frame. |
 | No CERRIF on the way down from warning or passive | The error counters are polled while the node is not error-active. |
 | Corrupted reads | Every read uses READ_CRC and retries up to 3 times. |

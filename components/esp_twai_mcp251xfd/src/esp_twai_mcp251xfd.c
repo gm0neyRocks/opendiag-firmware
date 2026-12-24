@@ -739,6 +739,12 @@ esp_err_t twai_new_node_mcp251xfd(spi_host_device_t bus,
     };
     ESP_GOTO_ON_ERROR(spi_bus_add_device(bus, &dev_cfg, &ctx->spi), err, TAG,
                       "add SPI device");
+    size_t max_transfer = 0; /* known only once the bus has a device */
+    ESP_GOTO_ON_ERROR(spi_bus_get_max_transaction_len(bus, &max_transfer), err,
+                      TAG, "SPI bus limit");
+    ESP_GOTO_ON_FALSE(max_transfer >= MCP_SPI_BUF_SIZE, ESP_ERR_INVALID_ARG,
+                      err, TAG, "SPI bus allows %u bytes, need %u (enable DMA)",
+                      (unsigned)max_transfer, (unsigned)MCP_SPI_BUF_SIZE);
 
     int cret = mcp_reset(&ctx->dev, &ctx->devid);
     ESP_GOTO_ON_FALSE(cret == MCP_OK,

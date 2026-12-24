@@ -32,7 +32,9 @@ extern "C" {
 
 #define MCP_CRC_READ_RETRIES 3
 #define MCP_MAX_PAYLOAD 64
-#define MCP_SPI_BUF_SIZE (3 + 12 + MCP_MAX_PAYLOAD + 2)
+/* Received objects fetched by one SPI read, at most. */
+#define MCP_RX_BATCH_BYTES 512
+#define MCP_SPI_BUF_SIZE (3 + MCP_RX_BATCH_BYTES + 2 + 3) /* whole words */
 
 typedef struct {
     /* Full-duplex transfer of len bytes under one chip-select assertion.
@@ -128,6 +130,7 @@ typedef struct {
     uint8_t tx_inflight;   /* frames in the chip's TX FIFO */
     uint8_t tx_head;       /* index of the next TX slot we expect to fill */
     uint8_t rx_tail;       /* index of the next RX object we expect to read */
+    uint8_t rx_released;   /* UINCs sent since the user address was checked */
     uint8_t tef_tail;
     uint8_t tef_stall; /* consecutive stale TEF reads */
 
@@ -136,6 +139,7 @@ typedef struct {
     /* Word aligned for SPI DMA. */
     uint8_t txbuf[MCP_SPI_BUF_SIZE] __attribute__((aligned(4)));
     uint8_t rxbuf[MCP_SPI_BUF_SIZE] __attribute__((aligned(4)));
+    uint8_t rxobjs[MCP_RX_BATCH_BYTES];
 } mcp_dev_t;
 
 /* Sequence numbers are carried in a 7-bit field; the driver's own counters

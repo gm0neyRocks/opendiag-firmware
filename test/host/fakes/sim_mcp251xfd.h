@@ -46,6 +46,7 @@ typedef struct {
     int corrupt_writes;      // next N WRITE_CRC / WRITE_SAFE arrive damaged
     int corrupt_safe_writes; // next N WRITE_SAFE only arrive damaged
     int tef_stale_reads;     // next TEF object reads N times as old RAM
+    bool false_half_full;    // RX half-full flag set with fewer waiting
     bool dead;               // MISO stuck: every read returns 0xff
 
     // Stale TEF object waiting to land in RAM

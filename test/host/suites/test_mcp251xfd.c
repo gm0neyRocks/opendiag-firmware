@@ -350,6 +350,70 @@ TEST(a_refused_rx_release_does_not_repeat_the_frame) {
     TEST_ASSERT_EQUAL_INT(1, dev.stats.uinc_retries);
 }
 
+TEST(waiting_frames_are_read_in_batches_across_the_wrap) {
+    for (int fd = 0; fd < 2; fd++) {
+        td_setup();
+        bring_up(fd, -1, fd ? MCP_MODE_MIXED : MCP_MODE_CAN2_0);
+        int sent = 0;
+        for (int round = 0; round < 6; round++) {
+            for (int i = 0; i < dev.rx_depth - 1; i++) {
+                mcp_frame_t f = frame(sent, false, fd ? 15 : 8);
+                f.fdf = fd;
+                TEST_ASSERT(sim_mcp_receive(&sim, &f));
+                sent++;
+            }
+            int before = sim.xfers;
+            drain();
+            /* One at a time costs three transfers a frame. */
+            TEST_ASSERT(sim.xfers - before < 5 * dev.rx_depth / 2);
+        }
+        TEST_ASSERT_EQUAL_INT(sent, nrx);
+        for (int i = 0; i < sent; i++) {
+            mcp_frame_t f = frame(i, false, fd ? 15 : 8);
+            f.fdf = fd;
+            assert_same(&f, &rx[i]);
+        }
+        TEST_ASSERT_EQUAL_INT(0, dev.stats.rx_tail_resyncs);
+    }
+}
+
+TEST(refused_releases_inside_a_batch_do_not_repeat_frames) {
+    for (int refused = 1; refused <= 20; refused++) {
+        td_setup();
+        bring_up(false, -1, MCP_MODE_CAN2_0);
+        for (int i = 0; i < dev.rx_depth; i++) {
+            mcp_frame_t f = frame(i, false, 8);
+            sim_mcp_receive(&sim, &f);
+        }
+        sim.corrupt_safe_writes = refused;
+        drain();
+        TEST_ASSERT_EQUAL_INT(dev.rx_depth, nrx);
+        for (int i = 0; i < nrx; i++)
+            TEST_ASSERT_EQUAL_HEX32(i, rx[i].id);
+        TEST_ASSERT_EQUAL_INT(refused, dev.stats.uinc_retries);
+        TEST_ASSERT_EQUAL_INT(0, dev.stats.rx_tail_resyncs);
+    }
+}
+
+TEST(a_batch_stops_at_objects_left_from_the_last_lap) {
+    bring_up(false, -1, MCP_MODE_CAN2_0);
+    int sent = 0;
+    for (; sent < dev.rx_depth; sent++) { /* fill RAM with old objects */
+        mcp_frame_t f = frame(sent, false, 8);
+        sim_mcp_receive(&sim, &f);
+    }
+    drain();
+    sim.false_half_full = true;
+    for (int i = 0; i < 3; i++, sent++) {
+        mcp_frame_t f = frame(sent, false, 8);
+        sim_mcp_receive(&sim, &f);
+    }
+    drain();
+    TEST_ASSERT_EQUAL_INT(sent, nrx);
+    for (int i = 0; i < nrx; i++)
+        TEST_ASSERT_EQUAL_HEX32(i, rx[i].id);
+}
+
 TEST(a_stale_transmit_event_is_retried_not_misreported) {
     bring_up(false, -1, MCP_MODE_INT_LOOPBACK);
     mcp_frame_t f = frame(0x10, false, 1);

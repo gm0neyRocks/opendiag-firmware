@@ -331,6 +331,10 @@ static void refresh(sim_mcp_t *s) {
             if (tx ? q->count < q->depth : q->count > 0) {
                 sta |= MCP_FIFOSTA_TFNRFNIF;
             }
+            if (!tx &&
+                (q->count >= q->depth / 2 || (s->false_half_full && q->count))) {
+                sta |= MCP_FIFOSTA_TFHRFHIF;
+            }
             sta |=
                 MCP_FIELD_PREP(MCP_FIFOSTA_FIFOCI_MASK, tx ? q->tail : q->head);
             uint16_t idx = tx ? q->head : q->tail;
@@ -562,14 +566,14 @@ int sim_mcp_xfer(void *user, const uint8_t *tx, uint8_t *rx, size_t len) {
         }
         refresh(s);
         size_t n = in_ram(addr) ? (size_t)tx[2] * 4 : tx[2];
-        uint8_t data[300];
+        uint8_t data[1020];
         for (size_t i = 0; i < n && i < sizeof(data); i++) {
             data[i] = read_byte(s, (uint16_t)(addr + i));
         }
         uint16_t crc = mcp_crc16(MCP_CRC_SEED, tx, 3);
         crc = mcp_crc16(crc, data, n);
         // The chip clocks out n bytes and its CRC whatever the host expects.
-        uint8_t out[302];
+        uint8_t out[1022];
         memcpy(out, data, n);
         out[n] = (uint8_t)(crc >> 8);
         out[n + 1] = (uint8_t)crc;
@@ -593,7 +597,7 @@ int sim_mcp_xfer(void *user, const uint8_t *tx, uint8_t *rx, size_t len) {
             raise_crc_flag(s, MCP_CRC_FERRIF);
             return 0;
         }
-        uint8_t data[300];
+        uint8_t data[1020];
         memcpy(data, &tx[3], n);
         bool damaged = false;
         if (s->corrupt_writes > 0) {
