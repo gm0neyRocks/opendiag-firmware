@@ -38,6 +38,7 @@ typedef struct {
     sim_fifo_t fifo[32]; // 0 = TXQ, 1..31
     sim_fifo_t tef;
     uint32_t tbc;
+    uint8_t bad_word[512]; // RAM words with an ECC error: 1 single, 2 double
 
     // Behaviour knobs and fault injection
     sim_bus_t bus;
@@ -47,6 +48,7 @@ typedef struct {
     int corrupt_safe_writes; // next N WRITE_SAFE only arrive damaged
     int tef_stale_reads;     // next TEF object reads N times as old RAM
     bool false_half_full;    // RX half-full flag set with fewer waiting
+    int stuck_word;          // RAM word that rewriting does not fix, or -1
     bool dead;               // MISO stuck: every read returns 0xff
 
     // Stale TEF object waiting to land in RAM
@@ -78,7 +80,9 @@ bool sim_mcp_receive(sim_mcp_t *sim, const mcp_frame_t *frame);
 // Error counters and flags; raises CERRIF.
 void sim_mcp_set_trec(sim_mcp_t *sim, uint32_t trec);
 void sim_mcp_inject_serr(sim_mcp_t *sim);
-void sim_mcp_inject_ecc(sim_mcp_t *sim, bool double_bit);
+// Damage the RAM word at this offset, as a bit error in the cell would. Reads
+// of it and frames sent from it then behave as seen on an MCP2518FD.
+void sim_mcp_damage_ram(sim_mcp_t *sim, uint16_t off, bool double_bit);
 void sim_mcp_inject_bus_error(sim_mcp_t *sim, uint32_t bdiag1);
 
 bool sim_mcp_int_asserted(sim_mcp_t *sim);

@@ -100,6 +100,7 @@ void sim_mcp_init(sim_mcp_t *s) {
     wr32(&s->spec[MCP_REG_IOCON - 0xe00], 0x00000003);
     wr32(&s->spec[MCP_REG_DEVID - 0xe00], 0x00000014);
     layout(s);
+    s->stuck_word = -1;
     s->resets++;
 }
 
@@ -168,6 +169,7 @@ static bool deliver(sim_mcp_t *s, const mcp_frame_t *f) {
         }
         uint8_t *o = &s->ram[q->base + q->head * q->item];
         memset(o, 0, q->item);
+        memset(&s->bad_word[(o - s->ram) / 4], 0, q->item / 4);
         uint32_t flags = MCP_FIELD_PREP(MCP_OBJ_FLAGS_DLC_MASK, f->dlc) |
                          MCP_FIELD_PREP(MCP_OBJ_FLAGS_FILHIT_MASK, m);
         flags |= f->ide ? MCP_OBJ_FLAGS_IDE : 0;
@@ -231,6 +233,19 @@ static void push_tef(sim_mcp_t *s, uint32_t id_word, uint32_t flags) {
     t->count++;
 }
 
+// The chip reads a RAM word. Every error sets SECIF; a double one sets DEDIF
+// too. Only the latest address is kept.
+static bool ecc_check(sim_mcp_t *s, uint16_t off) {
+    uint8_t bad = s->bad_word[off / 4];
+    if (!bad || !(s->spec[MCP_REG_ECCCON - 0xe00] & MCP_ECCCON_ECCEN)) {
+        return false;
+    }
+    wr32(&s->spec[MCP_REG_ECCSTAT - 0xe00],
+         ((uint32_t)(MCP_RAM_START + (off & ~3u)) << 16) | MCP_ECCSTAT_SECIF |
+             (bad == 2 ? MCP_ECCSTAT_DEDIF : 0));
+    return true;
+}
+
 static bool can_transmit(uint8_t mode) {
     return mode == MCP_MODE_MIXED || mode == MCP_MODE_CAN2_0 ||
            mode == MCP_MODE_INT_LOOPBACK || mode == MCP_MODE_EXT_LOOPBACK;
@@ -275,6 +290,24 @@ static void transmit_fifo(sim_mcp_t *s, int n) {
             f.len = 8;
         }
         memcpy(f.data, &o[8], f.len);
+        bool bad = false, bad2 = false;
+        for (uint16_t i = 0; i < 8 + f.len; i += 4) {
+            uint16_t off = (uint16_t)(o - s->ram + i);
+            if (ecc_check(s, off)) {
+                bad = true;
+                bad2 |= s->bad_word[off / 4] == 2;
+            }
+        }
+        if (bad) {
+            sfr_set32(s, MCP_REG_INT, sfr32(s, MCP_REG_INT) | MCP_INT_SERRIF);
+        }
+        if (bad2 && !loopback) {
+            // Seen on a bus: the frame stays queued and the mode changes. In
+            // internal loopback it is sent all the same. That a single-bit
+            // error does not stop it either is the worst case, not measured.
+            set_opmod(s, MCP_MODE_RESTRICTED);
+            return;
+        }
         if (s->nsent < SIM_MAX_SENT) {
             s->sent[s->nsent++] = f;
         }
@@ -331,8 +364,8 @@ static void refresh(sim_mcp_t *s) {
             if (tx ? q->count < q->depth : q->count > 0) {
                 sta |= MCP_FIFOSTA_TFNRFNIF;
             }
-            if (!tx &&
-                (q->count >= q->depth / 2 || (s->false_half_full && q->count))) {
+            if (!tx && (q->count >= q->depth / 2 ||
+                        (s->false_half_full && q->count))) {
                 sta |= MCP_FIFOSTA_TFHRFHIF;
             }
             sta |=
@@ -398,6 +431,9 @@ static uint8_t read_byte(sim_mcp_t *s, uint16_t a) {
                 s->tef_pending = false;
             }
         }
+    }
+    if (a >= MCP_RAM_START && a < MCP_RAM_START + MCP_RAM_SIZE && a % 4 == 0) {
+        ecc_check(s, (uint16_t)(a - MCP_RAM_START));
     }
     uint8_t *c = cell(s, a);
     return c ? *c : 0;
@@ -512,6 +548,10 @@ static void write_byte(sim_mcp_t *s, uint16_t a, uint8_t v) {
     uint8_t *c = cell(s, a);
     if (c) {
         *c = v;
+    }
+    if (a >= MCP_RAM_START && a < MCP_RAM_START + MCP_RAM_SIZE &&
+        (a - MCP_RAM_START) / 4 != s->stuck_word) {
+        s->bad_word[(a - MCP_RAM_START) / 4] = 0;
     }
 }
 
@@ -663,9 +703,9 @@ void sim_mcp_inject_serr(sim_mcp_t *s) {
     set_opmod(s, MCP_MODE_RESTRICTED);
 }
 
-void sim_mcp_inject_ecc(sim_mcp_t *s, bool double_bit) {
-    uint8_t *e = &s->spec[MCP_REG_ECCSTAT - 0xe00];
-    *e |= double_bit ? MCP_ECCSTAT_DEDIF : MCP_ECCSTAT_SECIF;
+void sim_mcp_damage_ram(sim_mcp_t *s, uint16_t off, bool double_bit) {
+    s->bad_word[off / 4] = double_bit ? 2 : 1;
+    s->ram[off] ^= double_bit ? 0x18 : 0x08;
 }
 
 void sim_mcp_inject_bus_error(sim_mcp_t *s, uint32_t bdiag1) {

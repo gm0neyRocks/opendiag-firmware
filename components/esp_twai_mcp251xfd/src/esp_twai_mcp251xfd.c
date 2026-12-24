@@ -293,11 +293,22 @@ static void report_failed(mcp_ctx_t *ctx, const twai_frame_t *f) {
     frame_finished(ctx);
 }
 
-/* Move queued frames into the chip FIFO while it has room. Lock held. */
-static void pump_tx(mcp_ctx_t *ctx) {
+/* Frames moved to the chip between two looks at its receive FIFO. A push takes
+ * about as long as a short frame at 1 Mbit/s, and the receive FIFO of an FD
+ * node holds only 18: filling the transmit FIFO in one go loses frames on a
+ * busy bus. This way an overload slows our own sending instead. */
+#define TX_PER_PASS 2
+
+/* Move queued frames into the chip FIFO while it has room. Lock held. Returns
+ * whether it stopped at TX_PER_PASS, with more to do. */
+static bool pump_tx(mcp_ctx_t *ctx) {
     const twai_frame_t *f;
+    int pushed = 0;
     while (ctx->dev.started && !ctx->dev.parked &&
            xQueuePeek(ctx->txq, &f, 0) == pdTRUE) {
+        if (pushed == TX_PER_PASS) {
+            return true;
+        }
         mcp_frame_t m;
         to_core_frame(f, &m);
         uint32_t seq;
@@ -312,7 +323,9 @@ static void pump_tx(mcp_ctx_t *ctx) {
             continue;
         }
         ctx->inflight[seq] = f;
+        pushed++;
     }
+    return false;
 }
 
 static void fail_queued(mcp_ctx_t *ctx) {
@@ -357,7 +370,11 @@ static void worker(void *arg) {
                 if (ret < 0) {
                     ESP_LOGW(TAG, "service failed (%d)", ret);
                 }
-                pump_tx(ctx);
+                bool more = pump_tx(ctx);
+                if (more) {
+                    idle_passes = 0; /* frames moved */
+                    continue;
+                }
                 if (ret <= 0 && gpio_get_level(ctx->int_gpio)) {
                     break; /* INT# released: the next event is a new edge */
                 }
@@ -673,6 +690,9 @@ esp_err_t twai_mcp251xfd_get_stats(twai_node_handle_t node,
         .tef_resyncs = c->tef_resyncs,
         .ecc_sec = c->ecc_sec,
         .ecc_ded = c->ecc_ded,
+        .rx_ecc_dropped = c->rx_ecc_dropped,
+        .tx_ecc_repairs = c->tx_ecc_repairs,
+        .tx_ecc_failures = c->tx_ecc_failures,
         .serr = c->serr,
         .mode_restores = c->mode_restores,
         .bus_errors = c->bus_errors,

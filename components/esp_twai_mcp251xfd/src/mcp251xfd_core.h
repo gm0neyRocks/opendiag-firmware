@@ -34,6 +34,8 @@ extern "C" {
 #define MCP_MAX_PAYLOAD 64
 /* Received objects fetched by one SPI read, at most. */
 #define MCP_RX_BATCH_BYTES 512
+/* Transmit FIFO, at most: 16 classic objects or 8 FD ones. */
+#define MCP_TX_RAM_BYTES (8 * (8 + MCP_MAX_PAYLOAD))
 #define MCP_SPI_BUF_SIZE (3 + MCP_RX_BATCH_BYTES + 2 + 3) /* whole words */
 
 typedef struct {
@@ -101,13 +103,16 @@ typedef struct {
     uint32_t rx_overflows;    /* RXOVIF: chip dropped a frame */
     uint32_t rx_tail_resyncs; /* RX user address not where we expected */
     uint32_t tx_frames;
-    uint32_t tef_stale;    /* TEF object not yet written (erratum) */
-    uint32_t tef_resyncs;  /* TEF sequence jumped */
-    uint32_t uinc_retries; /* a WRITE_SAFE UINC was dropped, sent again */
-    uint32_t ecc_sec;
-    uint32_t ecc_ded;
-    uint32_t serr;          /* system error (MAB under/overflow) */
-    uint32_t mode_restores; /* mode changed behind our back, put back */
+    uint32_t tef_stale;       /* TEF object not yet written (erratum) */
+    uint32_t tef_resyncs;     /* TEF sequence jumped */
+    uint32_t uinc_retries;    /* a WRITE_SAFE UINC was dropped, sent again */
+    uint32_t ecc_sec;         /* damaged RAM words: single-bit only */
+    uint32_t ecc_ded;         /* damaged RAM words: more than one bit */
+    uint32_t rx_ecc_dropped;  /* received frames lost to a damaged word */
+    uint32_t tx_ecc_repairs;  /* frames to send that were written again */
+    uint32_t tx_ecc_failures; /* gave up: the same frame kept failing */
+    uint32_t serr;            /* system error (MAB under/overflow) */
+    uint32_t mode_restores;   /* mode changed behind our back, put back */
     uint32_t bus_errors;
 } mcp_stats_t;
 
@@ -132,7 +137,11 @@ typedef struct {
     uint8_t rx_tail;       /* index of the next RX object we expect to read */
     uint8_t rx_released;   /* UINCs sent since the user address was checked */
     uint8_t tef_tail;
-    uint8_t tef_stall; /* consecutive stale TEF reads */
+    uint8_t tef_stall;      /* consecutive stale TEF reads */
+    uint16_t tx_damaged;    /* by slot: may have been sent with a bad word */
+    uint32_t tx_ecc_seq;    /* the frame repaired last */
+    uint8_t tx_ecc_repeats; /* and how often in a row */
+    bool tx_ecc_giveup;
 
     mcp_stats_t stats;
 
@@ -140,6 +149,7 @@ typedef struct {
     uint8_t txbuf[MCP_SPI_BUF_SIZE] __attribute__((aligned(4)));
     uint8_t rxbuf[MCP_SPI_BUF_SIZE] __attribute__((aligned(4)));
     uint8_t rxobjs[MCP_RX_BATCH_BYTES];
+    uint8_t txobjs[MCP_TX_RAM_BYTES]; /* copy of the TX FIFO, for repairs */
 } mcp_dev_t;
 
 /* Sequence numbers are carried in a 7-bit field; the driver's own counters

@@ -88,9 +88,12 @@ typedef struct {
     uint32_t tx_frames;
     uint32_t tef_stale; /**< Stale transmit events retried (errata) */
     uint32_t tef_resyncs;
-    uint32_t ecc_sec; /**< RAM single-bit errors */
-    uint32_t ecc_ded; /**< RAM double-bit errors */
-    uint32_t serr;    /**< System errors (MAB under/overflow) */
+    uint32_t ecc_sec;         /**< Damaged RAM words, single-bit only */
+    uint32_t ecc_ded;         /**< Damaged RAM words, more than one bit */
+    uint32_t rx_ecc_dropped;  /**< Received frames lost to a damaged word */
+    uint32_t tx_ecc_repairs;  /**< Frames to send that were written again */
+    uint32_t tx_ecc_failures; /**< Gave up on a frame that kept failing */
+    uint32_t serr;            /**< System errors (MAB under/overflow) */
     uint32_t mode_restores;
     uint32_t bus_errors;
     uint32_t devid; /**< DEVID register (0 on MCP2517FD) */

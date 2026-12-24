@@ -145,6 +145,34 @@ TEST(configure_writes_the_500k_register_value_microchip_lists) {
     TEST_ASSERT_EQUAL_HEX32(0x003e0f0f, sim_mcp_reg(&sim, MCP_REG_NBTCFG));
 }
 
+/* Every data rate offered: the exact rate, the registers it becomes, and a
+ * delay compensation offset at the sample point. */
+TEST(fd_data_rates_give_these_registers) {
+    static const struct {
+        uint32_t rate, dbtcfg, tdco;
+    } want[] = {
+        {1000000, 0x001e0707, 32}, /* 40 quanta, sampled at 80% */
+        {2000000, 0x000e0303, 16}, /* 20, 80% */
+        {4000000, 0x00060101, 8},  /* 10, 80% */
+        {5000000, 0x00040101, 6},  /* 8, 75% */
+        {8000000, 0x00020000, 4},  /* 5, 80% */
+    };
+    for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        td_setup();
+        mcp_config_t c = config(true, -1);
+        TEST_ASSERT_EQUAL_INT(
+            0, mcp_calc_data(c.osc_hz, want[i].rate, 0, &c.data));
+        TEST_ASSERT_EQUAL_INT(c.osc_hz, want[i].rate * c.data.brp *
+                                            (1 + c.data.tseg1 + c.data.tseg2));
+        TEST_ASSERT_EQUAL_INT(0, mcp_reset(&dev, NULL));
+        TEST_ASSERT_EQUAL_INT(0, mcp_configure(&dev, &c));
+        TEST_ASSERT_EQUAL_HEX32(want[i].dbtcfg,
+                                sim_mcp_reg(&sim, MCP_REG_DBTCFG));
+        TEST_ASSERT_EQUAL_HEX32(0x00020000 | want[i].tdco << 8,
+                                sim_mcp_reg(&sim, MCP_REG_TDC));
+    }
+}
+
 TEST(reset_finds_the_chip_and_reads_devid) {
     uint32_t devid = 0;
     TEST_ASSERT_EQUAL_INT(0, mcp_reset(&dev, &devid));
@@ -364,8 +392,8 @@ TEST(waiting_frames_are_read_in_batches_across_the_wrap) {
             }
             int before = sim.xfers;
             drain();
-            /* One at a time costs three transfers a frame. */
-            TEST_ASSERT(sim.xfers - before < 5 * dev.rx_depth / 2);
+            /* One at a time costs four transfers a frame. */
+            TEST_ASSERT(sim.xfers - before < 3 * dev.rx_depth);
         }
         TEST_ASSERT_EQUAL_INT(sent, nrx);
         for (int i = 0; i < sent; i++) {
@@ -508,14 +536,156 @@ TEST(a_system_error_is_counted_and_the_mode_put_back) {
     TEST_ASSERT_EQUAL_INT(1, dev.stats.mode_restores);
 }
 
-TEST(ecc_errors_are_counted_and_cleared) {
+/* n frames waiting in the receive FIFO, the ones in the mask damaged. */
+static void receive_damaged(int n, uint32_t mask, bool double_bit, int word) {
+    for (int i = 0; i < n; i++) {
+        mcp_frame_t f = frame(0x100 + i, false, 8);
+        TEST_ASSERT(sim_mcp_receive(&sim, &f));
+        if (mask & (1u << i))
+            sim_mcp_damage_ram(
+                &sim, (uint16_t)(dev.rx_base + i * dev.rx_item + 4 * word),
+                double_bit);
+    }
+}
+
+TEST(a_damaged_received_frame_is_dropped_and_its_neighbours_kept) {
+    for (int dbl = 0; dbl < 2; dbl++) {
+        /* any word: ID, flags, timestamp, data */
+        for (int word = 0; word < 5; word++) {
+            td_setup();
+            bring_up(false, -1, MCP_MODE_CAN2_0);
+            receive_damaged(20, 1u << 0 | 1u << 7 | 1u << 8 | 1u << 19, dbl,
+                            word);
+            drain();
+            TEST_ASSERT_EQUAL_INT(16, nrx);
+            TEST_ASSERT_EQUAL_INT(4, dev.stats.rx_ecc_dropped);
+            for (int i = 0, k = 0; i < 20; i++) {
+                if (i == 0 || i == 7 || i == 8 || i == 19)
+                    continue;
+                mcp_frame_t f = frame(0x100 + i, false, 8);
+                assert_same(&f, &rx[k++]);
+            }
+            TEST_ASSERT(dbl ? dev.stats.ecc_ded > 0 : dev.stats.ecc_sec > 0);
+        }
+    }
+}
+
+TEST(a_damaged_frame_to_send_is_rewritten_and_goes_out_intact) {
+    for (int word = 0; word < 4; word++) {
+        td_setup();
+        bring_up(false, -1, MCP_MODE_CAN2_0);
+        sim.hold_tx = true;
+        mcp_frame_t f[3];
+        for (int i = 0; i < 3; i++) {
+            f[i] = frame(0x200 + i, false, 8);
+            TEST_ASSERT_EQUAL_INT(0, mcp_tx_push(&dev, &f[i], NULL));
+        }
+        sim_mcp_damage_ram(
+            &sim, (uint16_t)(dev.tx_base + dev.tx_item + 4 * word), true);
+        sim_mcp_step(&sim);
+        TEST_ASSERT_EQUAL_INT(1, sim.nsent);
+        TEST_ASSERT_EQUAL_INT(MCP_MODE_RESTRICTED, sim_mcp_opmod(&sim));
+        drain();
+        TEST_ASSERT_EQUAL_INT(MCP_MODE_CAN2_0, sim_mcp_opmod(&sim));
+        sim_mcp_step(&sim);
+        drain();
+        TEST_ASSERT_EQUAL_INT(3, sim.nsent);
+        TEST_ASSERT_EQUAL_INT(3, ntxd);
+        for (int i = 0; i < 3; i++) {
+            assert_same(&f[i], &sim.sent[i]);
+            TEST_ASSERT(txd[i].ok);
+        }
+        TEST_ASSERT_EQUAL_INT(1, dev.stats.tx_ecc_repairs);
+    }
+}
+
+TEST(a_frame_that_left_damaged_is_reported_as_failed) {
     bring_up(false, -1, MCP_MODE_CAN2_0);
-    sim_mcp_inject_ecc(&sim, false);
+    sim.hold_tx = true;
+    for (int i = 0; i < 3; i++) {
+        mcp_frame_t f = frame(0x200 + i, false, 8);
+        TEST_ASSERT_EQUAL_INT(0, mcp_tx_push(&dev, &f, NULL));
+    }
+    sim_mcp_damage_ram(&sim, (uint16_t)(dev.tx_base + dev.tx_item + 8), false);
+    sim_mcp_step(&sim);
     drain();
-    sim_mcp_inject_ecc(&sim, true);
+    TEST_ASSERT_EQUAL_INT(3, ntxd);
+    TEST_ASSERT(txd[0].ok);
+    TEST_ASSERT_FALSE(txd[1].ok);
+    TEST_ASSERT(txd[2].ok);
+    /* The slot is not remembered as damaged when it is used again. */
+    sim.hold_tx = false;
+    for (int i = 0; i < 20; i++) {
+        mcp_frame_t f = frame(0x300 + i, false, 8);
+        TEST_ASSERT_EQUAL_INT(0, mcp_tx_push(&dev, &f, NULL));
+        drain();
+        TEST_ASSERT(txd[3 + i].ok);
+    }
+}
+
+TEST(a_transmit_slot_that_stays_bad_fails_the_queue_and_does_not_hang) {
+    bring_up(false, -1, MCP_MODE_CAN2_0);
+    sim.hold_tx = true;
+    for (int i = 0; i < 2; i++) {
+        mcp_frame_t f = frame(0x200 + i, false, 8);
+        TEST_ASSERT_EQUAL_INT(0, mcp_tx_push(&dev, &f, NULL));
+    }
+    mcp_frame_t in = frame(0x7e8, false, 8);
+    TEST_ASSERT(sim_mcp_receive(&sim, &in));
+    sim.stuck_word = (dev.tx_base + 8) / 4;
+    sim_mcp_damage_ram(&sim, (uint16_t)(dev.tx_base + 8), true);
+    for (int i = 0; i < 8; i++) {
+        sim_mcp_step(&sim);
+        drain();
+    }
+    TEST_ASSERT_EQUAL_INT(0, sim.nsent);
+    TEST_ASSERT_EQUAL_INT(2, ntxd);
+    TEST_ASSERT_FALSE(txd[0].ok || txd[1].ok);
+    TEST_ASSERT_EQUAL_INT(1, dev.stats.tx_ecc_failures);
+    TEST_ASSERT_EQUAL_INT(1, nrx); /* what was received is kept */
+    TEST_ASSERT_EQUAL_INT(MCP_MODE_CAN2_0, sim_mcp_opmod(&sim));
+    /* The cell recovers: sending works again. */
+    sim.stuck_word = -1;
+    mcp_frame_t f = frame(0x210, false, 8);
+    TEST_ASSERT_EQUAL_INT(0, mcp_tx_push(&dev, &f, NULL));
+    sim_mcp_step(&sim);
     drain();
-    TEST_ASSERT_EQUAL_INT(1, dev.stats.ecc_sec);
-    TEST_ASSERT_EQUAL_INT(1, dev.stats.ecc_ded);
+    TEST_ASSERT(txd[2].ok);
+}
+
+TEST(a_damaged_transmit_event_still_completes_its_frame) {
+    bring_up(false, -1, MCP_MODE_CAN2_0);
+    for (int i = 0; i < 3; i++) {
+        mcp_frame_t f = frame(0x200 + i, false, 8);
+        TEST_ASSERT_EQUAL_INT(0, mcp_tx_push(&dev, &f, NULL));
+    }
+    /* Sequence number bits in the second event. */
+    uint16_t off = (uint16_t)(dev.tef_base + MCP_TEFOBJ_SIZE + 4);
+    sim_mcp_damage_ram(&sim, off, true);
+    sim.ram[off + 1] ^= 0xfe;
+    drain();
+    TEST_ASSERT_EQUAL_INT(3, ntxd);
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT_EQUAL_INT(i, txd[i].seq);
+        TEST_ASSERT(txd[i].ok);
+    }
+}
+
+TEST(a_damaged_fd_frame_is_repaired_whole) {
+    bring_up(true, -1, MCP_MODE_MIXED);
+    sim.hold_tx = true;
+    mcp_frame_t f = frame(0x123, false, 15);
+    f.fdf = f.brs = true;
+    TEST_ASSERT_EQUAL_INT(0, mcp_tx_push(&dev, &f, NULL));
+    sim_mcp_damage_ram(&sim, (uint16_t)(dev.tx_base + 8 + 60), true);
+    sim_mcp_step(&sim);
+    TEST_ASSERT_EQUAL_INT(0, sim.nsent);
+    drain();
+    sim_mcp_step(&sim);
+    drain();
+    TEST_ASSERT_EQUAL_INT(1, sim.nsent);
+    assert_same(&f, &sim.sent[0]);
+    TEST_ASSERT(txd[0].ok);
 }
 
 TEST(bus_errors_map_to_twai_style_flags) {

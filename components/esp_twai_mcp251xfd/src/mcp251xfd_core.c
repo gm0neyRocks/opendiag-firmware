@@ -21,8 +21,10 @@
  *    sized from the half-full flag instead, starts at the user address,
  *    which the driver checks against its own tail index, and ends at any
  *    object whose timestamp runs backwards.
- *  - ECC is enabled with single and double error interrupts (erratum: the
- *    single error correction is not reliable; both are counted).
+ *  - ECC is enabled with single and double error interrupts. The single
+ *    error correction is not reliable (erratum), so both mean the word is
+ *    damaged: a receive object is dropped, a transmit object is written
+ *    again from the driver's copy.
  *  - A bus-off chip is parked in configuration mode (the MCP251xFD would
  *    otherwise rejoin by itself) until the caller asks to recover.
  */
@@ -45,6 +47,8 @@
 #define MCP_FRESET_POLL_TRIES 20
 #define MCP_TX_WRITE_TRIES 3
 #define MCP_TEF_STALL_LIMIT 3
+#define MCP_ECC_READ_TRIES 3
+#define MCP_TX_ECC_LIMIT 3 /* repairs of one frame before giving it up */
 
 #define MCP_FIFO_TX 1
 #define MCP_FIFO_RX 2
@@ -139,8 +143,7 @@ static int read_chunk(mcp_dev_t *dev, uint16_t addr, uint8_t *out, size_t len) {
 }
 
 int mcp_read(mcp_dev_t *dev, uint16_t addr, void *out, size_t len) {
-    const size_t max =
-        addr_in_ram(addr) ? MCP_XFER_MAX_RAM : MCP_XFER_MAX_REG;
+    const size_t max = addr_in_ram(addr) ? MCP_XFER_MAX_RAM : MCP_XFER_MAX_REG;
     uint8_t *p = out;
     if (addr_in_ram(addr) && ((addr | len) & 3)) {
         return MCP_EINVAL;
@@ -181,8 +184,7 @@ static int write_chunk(mcp_dev_t *dev, uint16_t addr, const uint8_t *in,
 }
 
 int mcp_write(mcp_dev_t *dev, uint16_t addr, const void *in, size_t len) {
-    const size_t max =
-        addr_in_ram(addr) ? MCP_XFER_MAX_RAM : MCP_XFER_MAX_REG;
+    const size_t max = addr_in_ram(addr) ? MCP_XFER_MAX_RAM : MCP_XFER_MAX_REG;
     const uint8_t *p = in;
     if (addr_in_ram(addr) && ((addr | len) & 3)) {
         return MCP_EINVAL;
@@ -461,7 +463,8 @@ static void plan_ram(mcp_dev_t *dev) {
     dev->tx_item = MCP_TXOBJ_HDR + payload;
     dev->rx_item = MCP_RXOBJ_HDR + payload;
     dev->tx_depth = dev->cfg.fd ? 8 : 16;
-    dev->tef_depth = dev->tx_depth; /* mcp_tx_push() keeps it from overflowing */
+    dev->tef_depth =
+        dev->tx_depth; /* mcp_tx_push() keeps it from overflowing */
     dev->tef_base = 0;
     dev->tx_base = (uint16_t)(dev->tef_depth * MCP_TEFOBJ_SIZE);
     dev->rx_base = (uint16_t)(dev->tx_base + dev->tx_depth * dev->tx_item);
@@ -653,6 +656,7 @@ static void fail_inflight(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
             ev->on_tx_done(arg, seq, false);
         }
     }
+    dev->tx_damaged = 0;
 }
 
 /* Bring the driver's FIFO indices back to the start. Only valid in
@@ -665,6 +669,9 @@ static void restart_fifo_indices(mcp_dev_t *dev) {
     dev->tef_tail = 0;
     dev->tef_stall = 0;
     dev->tef_seq_next = dev->tx_seq_next;
+    dev->tx_damaged = 0;
+    dev->tx_ecc_repeats = 0;
+    dev->tx_ecc_giveup = false;
 }
 
 int mcp_start(mcp_dev_t *dev, uint8_t target_mode) {
@@ -718,6 +725,89 @@ int mcp_recover(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
     dev->state = MCP_STATE_ACTIVE;
     if (old != dev->state && ev && ev->on_state) {
         ev->on_state(arg, old, dev->state);
+    }
+    return MCP_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Message RAM errors                                                  */
+/* ------------------------------------------------------------------ */
+
+/* The chip found a damaged word while loading a frame to send. On a bus it
+ * stops in restricted mode with the frame still queued, so the frame can be
+ * written again and goes out intact once the mode is put back. If it did not
+ * stop, the frame may have gone out damaged: repair it for any retry, but
+ * report it as failed. */
+static int repair_tx(mcp_dev_t *dev, uint16_t off) {
+    uint8_t slot = (uint8_t)((off - dev->tx_base) / dev->tx_item);
+    uint8_t oldest = (uint8_t)((dev->tx_head + dev->tx_depth -
+                                dev->tx_inflight % dev->tx_depth) %
+                               dev->tx_depth);
+    uint8_t ahead = (uint8_t)((slot + dev->tx_depth - oldest) % dev->tx_depth);
+    if (ahead >= dev->tx_inflight) {
+        return MCP_OK; /* not in use; the next frame overwrites it */
+    }
+    uint32_t seq = (dev->tef_seq_next + ahead) & MCP_SEQ_MASK;
+    if (dev->tx_ecc_repeats && dev->tx_ecc_seq == seq) {
+        dev->tx_ecc_repeats++;
+    } else {
+        dev->tx_ecc_seq = seq;
+        dev->tx_ecc_repeats = 1;
+    }
+    if (dev->tx_ecc_repeats > MCP_TX_ECC_LIMIT) {
+        dev->tx_ecc_giveup = true; /* the RAM itself is bad */
+        return MCP_OK;
+    }
+    uint8_t mode;
+    int ret = get_opmod(dev, &mode);
+    if (ret) {
+        return ret;
+    }
+    if (mode != MCP_MODE_RESTRICTED) {
+        dev->tx_damaged |= (uint16_t)(1u << slot);
+    }
+    for (int attempt = 0; attempt < MCP_TX_WRITE_TRIES; attempt++) {
+        ret = mcp_write(
+            dev, (uint16_t)(MCP_RAM_START + dev->tx_base + slot * dev->tx_item),
+            &dev->txobjs[slot * dev->tx_item], dev->tx_item);
+        if (!ret) {
+            ret = take_write_errors(dev);
+        }
+        if (!ret) {
+            dev->stats.tx_ecc_repairs++;
+            return MCP_OK;
+        }
+    }
+    return ret;
+}
+
+/* Take the ECC error the chip has latched, if any: count and clear it, and
+ * repair the transmit object if that is what it hit. *off is the damaged
+ * word's RAM offset. The chip keeps only the latest address, so an error
+ * somewhere else can hide one in the words just read: read them again. */
+static int take_ecc_error(mcp_dev_t *dev, bool *hit, uint16_t *off) {
+    uint32_t s;
+    *hit = false;
+    int ret = mcp_read_u32(dev, MCP_REG_ECCSTAT, &s);
+    if (ret || !(s & (MCP_ECCSTAT_SECIF | MCP_ECCSTAT_DEDIF))) {
+        return ret;
+    }
+    *hit = true;
+    /* A double error sets the single flag as well. */
+    if (s & MCP_ECCSTAT_DEDIF) {
+        dev->stats.ecc_ded++;
+    } else {
+        dev->stats.ecc_sec++;
+    }
+    ret = mcp_write_u8(dev, MCP_REG_ECCSTAT, 0);
+    if (ret) {
+        return ret;
+    }
+    *off =
+        (uint16_t)(MCP_FIELD_GET(MCP_ECCSTAT_ERRADDR_MASK, s) - MCP_RAM_START);
+    if (dev->started && !dev->parked && *off >= dev->tx_base &&
+        *off < dev->tx_base + dev->tx_depth * dev->tx_item) {
+        return repair_tx(dev, *off);
     }
     return MCP_OK;
 }
@@ -796,7 +886,7 @@ int mcp_tx_push(mcp_dev_t *dev, const mcp_frame_t *frame, uint32_t *seq_out) {
     put_le32(&obj[0], encode_id(frame->id, frame->ide));
     put_le32(&obj[4], flags);
     size_t padded = (len + 3u) & ~3u;
-    memset(&obj[MCP_TXOBJ_HDR], 0, padded);
+    memset(&obj[MCP_TXOBJ_HDR], 0, MCP_MAX_PAYLOAD);
     memcpy(&obj[MCP_TXOBJ_HDR], frame->data, len);
 
     /* Write the object, then make sure the chip saw it intact before the
@@ -841,7 +931,10 @@ int mcp_tx_push(mcp_dev_t *dev, const mcp_frame_t *frame, uint32_t *seq_out) {
     }
 
     dev->tx_seq_next = (seq + 1) & MCP_SEQ_MASK;
-    dev->tx_head = (uint8_t)((dev->tx_head + 1) % dev->tx_depth);
+    uint8_t slot = (uint8_t)((ua - dev->tx_base) / dev->tx_item);
+    memcpy(&dev->txobjs[slot * dev->tx_item], obj, dev->tx_item);
+    dev->tx_damaged &= (uint16_t)~(1u << slot);
+    dev->tx_head = (uint8_t)((slot + 1) % dev->tx_depth);
     dev->tx_inflight++;
     dev->stats.tx_frames++;
     if (seq_out) {
@@ -896,6 +989,31 @@ static uint8_t rx_batch(const mcp_dev_t *dev, uint32_t sta) {
     return n;
 }
 
+/* Read one receive object again after an ECC error in the batch it was in. */
+static int reread_rx(mcp_dev_t *dev, uint32_t ua, bool *damaged) {
+    *damaged = true;
+    for (int i = 0; i < MCP_ECC_READ_TRIES; i++) {
+        bool hit;
+        uint16_t off;
+        int ret = mcp_read(dev, (uint16_t)(MCP_RAM_START + ua), dev->rxobjs,
+                           dev->rx_item);
+        if (!ret) {
+            ret = take_ecc_error(dev, &hit, &off);
+        }
+        if (ret) {
+            return ret;
+        }
+        if (!hit) {
+            *damaged = false;
+            return MCP_OK;
+        }
+        if (off >= ua && off < ua + dev->rx_item) {
+            return MCP_OK;
+        }
+    }
+    return MCP_OK;
+}
+
 static int service_rx(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
     const uint16_t con = MCP_REG_FIFOCON(MCP_FIFO_RX);
     for (int guard = 0; guard < 2 * dev->rx_depth + 2; guard++) {
@@ -945,6 +1063,15 @@ static int service_rx(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
         uint8_t batch = rx_batch(dev, sta);
         ret = mcp_read(dev, (uint16_t)(MCP_RAM_START + ua), dev->rxobjs,
                        (size_t)batch * dev->rx_item);
+        bool hit = false, damaged = false;
+        uint16_t off;
+        if (!ret) {
+            ret = take_ecc_error(dev, &hit, &off);
+        }
+        if (!ret && hit) {
+            batch = 1; /* one at a time, to lose only the damaged one */
+            ret = reread_rx(dev, ua, &damaged);
+        }
         if (ret) {
             return ret;
         }
@@ -966,6 +1093,10 @@ static int service_rx(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
             dev->rx_released++;
             dev->rx_tail = (uint8_t)((dev->rx_tail + 1) % dev->rx_depth);
         }
+        if (damaged && good) {
+            dev->stats.rx_ecc_dropped++;
+            good = 0;
+        }
         for (uint8_t i = 0; i < good; i++) {
             mcp_frame_t f;
             decode_rx(dev, &dev->rxobjs[i * dev->rx_item], &f);
@@ -986,6 +1117,11 @@ static void complete_tx(mcp_dev_t *dev, const mcp_events_t *ev, void *arg,
     uint32_t seq = dev->tef_seq_next;
     dev->tef_seq_next = (seq + 1) & MCP_SEQ_MASK;
     if (dev->tx_inflight) {
+        uint16_t slot = (uint16_t)(1u << ((dev->tx_head + dev->tx_depth -
+                                           dev->tx_inflight % dev->tx_depth) %
+                                          dev->tx_depth));
+        ok = ok && !(dev->tx_damaged & slot);
+        dev->tx_damaged &= (uint16_t)~slot;
         dev->tx_inflight--;
     }
     if (ev && ev->on_tx_done) {
@@ -1026,6 +1162,20 @@ static int service_tef(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
             return ret;
         }
         uint32_t seq = MCP_FIELD_GET(MCP_OBJ_FLAGS_SEQ_MASK, get_le32(&obj[4]));
+        if (dev->tx_inflight && seq != dev->tef_seq_next) {
+            bool hit;
+            uint16_t off;
+            ret = take_ecc_error(dev, &hit, &off);
+            if (ret) {
+                return ret;
+            }
+            if (hit && off >= ua && off < ua + MCP_TEFOBJ_SIZE) {
+                /* The sequence number is damaged. Events come in order, so
+                 * this one is for the oldest frame. */
+                dev->stats.tef_resyncs++;
+                seq = dev->tef_seq_next;
+            }
+        }
 
         if (dev->tx_inflight == 0) {
             /* Nothing outstanding: a leftover event, drop it. */
@@ -1126,19 +1276,16 @@ static int service_ivm(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
     return MCP_OK;
 }
 
-static int service_ecc(mcp_dev_t *dev) {
-    uint32_t s;
-    int ret = mcp_read_u32(dev, MCP_REG_ECCSTAT, &s);
-    if (ret) {
-        return ret;
+/* One frame's slot keeps failing however often it is rewritten. Give up on
+ * what is queued instead of retrying for ever; the FIFO restarts empty. */
+static int give_up_tx(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
+    int ret = service_rx(dev, ev, arg); /* the restart empties this too */
+    int parked = park(dev, ev, arg);
+    dev->stats.tx_ecc_failures++;
+    if (!parked) {
+        parked = mcp_set_mode(dev, dev->target_mode);
     }
-    if (s & MCP_ECCSTAT_SECIF) {
-        dev->stats.ecc_sec++;
-    }
-    if (s & MCP_ECCSTAT_DEDIF) {
-        dev->stats.ecc_ded++;
-    }
-    return mcp_write_u8(dev, MCP_REG_ECCSTAT, 0);
+    return parked ? parked : ret;
 }
 
 int mcp_get_trec(mcp_dev_t *dev, mcp_state_t *state, uint8_t *tec,
@@ -1233,7 +1380,14 @@ int mcp_service(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
         }
     }
 
-    if (pending & MCP_INT_TEFIF) {
+    /* First: a transmit object repaired here must be known to be damaged
+     * before its event is read, and written before the mode is put back. */
+    if (pending & MCP_INT_ECCIF) {
+        bool hit;
+        uint16_t off;
+        ret = take_ecc_error(dev, &hit, &off);
+    }
+    if (!ret && (pending & MCP_INT_TEFIF)) {
         ret = service_tef(dev, ev, arg);
     }
     if (!ret && (pending & MCP_INT_TXATIF)) {
@@ -1245,9 +1399,6 @@ int mcp_service(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
     if (!ret && (pending & MCP_INT_IVMIF)) {
         ret = service_ivm(dev, ev, arg);
     }
-    if (!ret && (pending & MCP_INT_ECCIF)) {
-        ret = service_ecc(dev);
-    }
     if (pending & MCP_INT_SERRIF) {
         dev->stats.serr++;
     }
@@ -1256,6 +1407,9 @@ int mcp_service(mcp_dev_t *dev, const mcp_events_t *ev, void *arg) {
     }
     if (!ret && (pending & (MCP_INT_MODIF | MCP_INT_SERRIF))) {
         ret = service_mode(dev);
+    }
+    if (!ret && dev->tx_ecc_giveup && dev->started && !dev->parked) {
+        ret = give_up_tx(dev, ev, arg);
     }
     return ret ? ret : 1;
 }
