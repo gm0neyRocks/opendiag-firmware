@@ -65,6 +65,9 @@ typedef struct {
     twai_event_callbacks_t cbs;
     void *user_data;
 
+    /* Frames accepted by transmit and not yet reported through on_tx_done.
+     * EV_IDLE is only a wake-up; this is what says whether we are idle. */
+    atomic_uint outstanding;
     atomic_bool enabled;
     atomic_bool stopping;
     bool fd;
@@ -190,6 +193,13 @@ static void ev_rx(void *arg, const mcp_frame_t *f) {
     }
 }
 
+/* After the callback, so a waiter finds its effects in place. */
+static void frame_finished(mcp_ctx_t *ctx) {
+    if (atomic_fetch_sub(&ctx->outstanding, 1) == 1) {
+        xEventGroupSetBits(ctx->events, EV_IDLE);
+    }
+}
+
 static void ev_tx_done(void *arg, uint32_t seq, bool ok) {
     mcp_ctx_t *ctx = arg;
     const twai_frame_t *f = ctx->inflight[seq & MCP_SEQ_MASK];
@@ -198,6 +208,9 @@ static void ev_tx_done(void *arg, uint32_t seq, bool ok) {
         twai_tx_done_event_data_t ed = {.is_tx_success = ok,
                                         .done_tx_frame = f};
         ctx->cbs.on_tx_done(&ctx->api_base, &ed, ctx->user_data);
+    }
+    if (f) {
+        frame_finished(ctx);
     }
 }
 
@@ -277,6 +290,7 @@ static void report_failed(mcp_ctx_t *ctx, const twai_frame_t *f) {
                                         .done_tx_frame = f};
         ctx->cbs.on_tx_done(&ctx->api_base, &ed, ctx->user_data);
     }
+    frame_finished(ctx);
 }
 
 /* Move queued frames into the chip FIFO while it has room. Lock held. */
@@ -298,12 +312,6 @@ static void pump_tx(mcp_ctx_t *ctx) {
             continue;
         }
         ctx->inflight[seq] = f;
-    }
-}
-
-static void update_idle(mcp_ctx_t *ctx) {
-    if (uxQueueMessagesWaiting(ctx->txq) == 0 && ctx->dev.tx_inflight == 0) {
-        xEventGroupSetBits(ctx->events, EV_IDLE);
     }
 }
 
@@ -363,7 +371,6 @@ static void worker(void *arg) {
                     break;
                 }
             }
-            update_idle(ctx);
         }
         unlock(ctx);
         if (stuck) {
@@ -420,13 +427,15 @@ static esp_err_t node_disable(twai_node_handle_t node) {
     atomic_store(&ctx->enabled, false);
     int ret = mcp_stop(&ctx->dev, &core_events, ctx);
     fail_queued(ctx);
-    xEventGroupSetBits(ctx->events, EV_IDLE);
     unlock(ctx);
     return to_esp(ret);
 }
 
 static esp_err_t node_delete(twai_node_handle_t node) {
     mcp_ctx_t *ctx = __containerof(node, mcp_ctx_t, api_base);
+    if (atomic_load(&ctx->enabled) && ctx->dev.parked) {
+        node_disable(node); /* as on chip, a bus-off node can be deleted */
+    }
     ESP_RETURN_ON_FALSE(!atomic_load(&ctx->enabled), ESP_ERR_INVALID_STATE, TAG,
                         "disable the node first");
     if (ctx->task) {
@@ -575,12 +584,14 @@ static esp_err_t node_transmit(twai_node_handle_t node,
                 (h->fdf ? TWAIFD_FRAME_MAX_LEN : TWAI_FRAME_MAX_LEN),
         ESP_ERR_INVALID_ARG, TAG, "invalid frame");
 
-    xEventGroupClearBits(ctx->events, EV_IDLE);
+    /* Counted before it is queued: the worker may finish it at once. */
+    atomic_fetch_add(&ctx->outstanding, 1);
     if (xPortInIsrContext()) {
         BaseType_t woken = pdFALSE;
-        ESP_RETURN_ON_FALSE_ISR(xQueueSendFromISR(ctx->txq, &frame, &woken) ==
-                                    pdTRUE,
-                                ESP_ERR_TIMEOUT, TAG, "tx queue full");
+        if (xQueueSendFromISR(ctx->txq, &frame, &woken) != pdTRUE) {
+            atomic_fetch_sub(&ctx->outstanding, 1);
+            return ESP_ERR_TIMEOUT;
+        }
         kick(ctx);
         if (woken) {
             portYIELD_FROM_ISR();
@@ -592,7 +603,7 @@ static esp_err_t node_transmit(twai_node_handle_t node,
                        : timeout_ms < 0 ? portMAX_DELAY
                                         : pdMS_TO_TICKS(timeout_ms);
     if (xQueueSend(ctx->txq, &frame, ticks) != pdTRUE) {
-        update_idle(ctx);
+        frame_finished(ctx);
         return ESP_ERR_TIMEOUT;
     }
     kick(ctx);
@@ -603,11 +614,24 @@ static esp_err_t node_wait_tx_done(twai_node_handle_t node, int timeout_ms) {
     mcp_ctx_t *ctx = __containerof(node, mcp_ctx_t, api_base);
     ESP_RETURN_ON_FALSE(atomic_load(&ctx->enabled), ESP_ERR_INVALID_STATE, TAG,
                         "not enabled");
-    TickType_t ticks =
+    TickType_t left =
         timeout_ms < 0 ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
-    EventBits_t bits =
-        xEventGroupWaitBits(ctx->events, EV_IDLE, pdFALSE, pdTRUE, ticks);
-    return (bits & EV_IDLE) ? ESP_OK : ESP_ERR_TIMEOUT;
+    TimeOut_t start;
+    vTaskSetTimeOutState(&start);
+    for (;;) {
+        /* Clear, then look: the last frame sets the bit after the count, so
+         * one that finishes in between is not missed, and a bit left over
+         * from earlier frames is not taken for this one. */
+        xEventGroupClearBits(ctx->events, EV_IDLE);
+        if (atomic_load(&ctx->outstanding) == 0) {
+            xEventGroupSetBits(ctx->events, EV_IDLE); /* other waiters */
+            return ESP_OK;
+        }
+        if (xTaskCheckForTimeOut(&start, &left) == pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+        xEventGroupWaitBits(ctx->events, EV_IDLE, pdFALSE, pdTRUE, left);
+    }
 }
 
 static esp_err_t node_receive_isr(twai_node_handle_t node,

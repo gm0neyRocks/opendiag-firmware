@@ -16,6 +16,10 @@
 extern "C" {
 #endif
 
+/** Most frames the chip's transmit FIFO holds (8 with FD enabled). The driver
+ * can hold this many besides tx_queue_depth before on_tx_done. */
+#define TWAI_MCP251XFD_TX_FIFO_DEPTH 16
+
 /**
  * @brief MCP2517FD / MCP2518FD node configuration
  *
