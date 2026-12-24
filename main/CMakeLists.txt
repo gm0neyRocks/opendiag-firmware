@@ -49,6 +49,8 @@ idf_component_register(SRCS main.c
                             esp_driver_rmt
                             esp_driver_gptimer
                             esp_driver_twai
+                            esp_driver_spi
+                            esp_twai_mcp251xfd
                        REQUIRES driver freertos
                        INCLUDE_DIRS ""
                        PRIV_INCLUDE_DIRS ${OPENDIAG_FW_DIRS})

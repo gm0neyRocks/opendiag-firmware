@@ -438,6 +438,11 @@ back to the OBD-II connector, and so does a restart.
 - `canport` is refused while a CAN bus is open. Close it first.
 - Keep the tap short and twisted, and don't add a terminating resistor.
 
+**LILYGO T-2Can-FD:** here `canport aux` is the board's CAN1 port, which has a CAN controller of its
+own (an MCP2518FD). It is a full port, not a listen-only tap: it transmits and acknowledges unless
+the software opens the channel listen-only. `canport obd` is CAN0. Still only one of the two is
+open at a time, and CAN1 runs classic CAN only for now.
+
 Each command ends with a CR. An LF also ends a command, so CRLF and LF-only tools both work.
 
 `F` returns the status flags. It replies `F08` (data overrun) once frames have been lost to a full
@@ -510,7 +515,7 @@ for the list of commands.
 | `mode <name>` | Switch mode, for example `mode slcan` |
 | `elmtrace on` / `elmtrace off` | Copy every ELM327 request (`ELMTRC: >`) and reply (`ELMTRC: <`) to this console, whether the link is on USB or Bluetooth. Closing the console turns it off |
 | `ctrl <command>` | Run a [control command](#control-commands) |
-| `canport obd` / `canport aux` | Choose where the next CAN open goes: the OBD socket (pins 6/14, default) or the AUX_CAN header J3 (pin 1 CAN-H, pin 2 CAN-L, pin 3 GND, no termination). `aux` is always listen-only, so a tapped bus is never driven. Only one CAN at a time. A reset goes back to `obd` |
+| `canport obd` / `canport aux` | Choose where the next CAN open goes: the OBD socket (pins 6/14, default) or the AUX_CAN header J3 (pin 1 CAN-H, pin 2 CAN-L, pin 3 GND, no termination). `aux` is always listen-only, so a tapped bus is never driven (except on the T-2Can-FD, where it is the CAN1 port and can transmit). Only one CAN at a time. A reset goes back to `obd` |
 | `ble` | Show pairing status and, while a client is connected, what the connection settled on: ATT MTU, connection interval, latency, supervision timeout, PHY, and whether it is encrypted and bonded |
 | `ble pair` | Open the Bluetooth pairing window |
 | `ble forget` | Forget every paired phone |
@@ -533,7 +538,7 @@ for the list of commands.
 | `pinoff` | Release every pin the shell holds |
 | `hsvsense` | Show the measured high-side output voltage |
 | `kline …`, `j1850 …`, `vpw …`, `can …` | Per-bus test tools. Run one with no arguments, or see `help`, for its options. |
-| `can load <percent> <seconds> [id]` | Put bench traffic on the CAN bus at a set load, for testing another adapter's receive path. Sends 8-byte frames on one id (hex, default `123`; above `7FF` is sent as 29-bit) carrying a 32-bit counter and its inverse, paced by each frame's real length on the wire so the load is the share of time the bus is busy. Opens CAN at 500 kbit/s unless the shell already holds it. Prints progress each second and a summary at the end. Any key stops it early. Needs a second node on the bus to acknowledge the frames, and refuses `canport aux` |
+| `can load <percent> <seconds> [id]` | Put bench traffic on the CAN bus at a set load, for testing another adapter's receive path. Sends 8-byte frames on one id (hex, default `123`; above `7FF` is sent as 29-bit) carrying a 32-bit counter and its inverse, paced by each frame's real length on the wire so the load is the share of time the bus is busy. Opens CAN at 500 kbit/s unless the shell already holds it. Prints progress each second and a summary at the end. Any key stops it early. Needs a second node on the bus to acknowledge the frames, and refuses a bus opened listen-only |
 | `comm`, `heap`, `tasks` | Internal diagnostics |
 | `hscal`, `vbattcal`, `calset` | Factory voltage calibration. **Don't run these unless you're recalibrating the unit**, because they overwrite its stored calibration. |
 

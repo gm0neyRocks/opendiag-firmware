@@ -148,6 +148,7 @@ set(SUITES
     test_j2534_wire_cov
     test_can_driver_cov
     test_can_driver_nosilent
+    test_can_driver_can1
     test_mcp251xfd
 )
 
@@ -231,6 +232,7 @@ set(test_j2534_misc_cov_FW    ${test_j2534_FW})
 set(test_j2534_wire_cov_FW    ${test_j2534_FW})
 set(test_can_driver_cov_FW    ${test_can_driver_FW})
 set(test_can_driver_nosilent_FW ${test_can_driver_FW})
+set(test_can_driver_can1_FW ${test_can_driver_FW})
 # The MCP251xFD core is an ESP-IDF component, not part of main/; it is
 # portable C and runs here against the simulated chip in fakes/.
 set(MCP251XFD_DIR ${FW_DIR}/../components/esp_twai_mcp251xfd/src)
@@ -261,7 +263,8 @@ foreach(suite ${SUITES})
        OR suite STREQUAL "test_bus_tx_worker"
        OR suite STREQUAL "test_kline_init_cov" OR suite STREQUAL "test_kline_api_cov"
        OR suite STREQUAL "test_bus_tx_worker_cov" OR suite STREQUAL "test_can_driver_cov"
-       OR suite STREQUAL "test_can_driver_nosilent")
+       OR suite STREQUAL "test_can_driver_nosilent"
+       OR suite STREQUAL "test_can_driver_can1")
         target_include_directories(${suite} BEFORE PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/driver_stubs)
     endif()
@@ -270,6 +273,12 @@ foreach(suite ${SUITES})
     if(suite STREQUAL "test_can_driver_nosilent")
         target_include_directories(${suite} BEFORE PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/board_no_silent)
+    endif()
+
+    # Built against a board whose CAN1 is an MCP251xFD.
+    if(suite STREQUAL "test_can_driver_can1")
+        target_include_directories(${suite} BEFORE PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/board_can1_mcp251xfd)
     endif()
 
     if(suite STREQUAL "test_mcp251xfd")

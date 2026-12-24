@@ -13,10 +13,8 @@
  * stay undefined, so any code that needs them fails to compile on this board
  * until the feature gating removes it.
  *
- * Not used by this firmware, and left alone: the MCP2518FD CAN FD controller
- * on SPI (SCK 12, MOSI 11, MISO 13, CS 10, INT# 8, INT0 9, INT1 3, 40 MHz
- * crystal). After power-up it sits in configuration mode and stays off its
- * bus. GPIO 35 to 37 belong to the module's octal PSRAM. */
+ * Not used by this firmware, and left alone: the MCP2518FD's INT0 (9) and
+ * INT1 (3). GPIO 35 to 37 belong to the module's octal PSRAM. */
 
 /* CAN0 transceiver (Mornsun TD501MCAN, isolated module). It has TXD, RXD and
  * the bus pins only: no silent or standby input, so PIN_CAN0_SILENT is not
@@ -25,6 +23,15 @@
  * recessive (see can_bus.c). */
 #define PIN_CAN0_TX 7
 #define PIN_CAN0_RX 6
+
+/* CAN1: MCP2518FD CAN FD controller on SPI, with a 40 MHz crystal and its own
+ * TD501MCAN. Used for classic CAN. It stays in configuration mode, off its
+ * bus, until it is opened. */
+#define PIN_CAN1_SCK 12
+#define PIN_CAN1_MOSI 11
+#define PIN_CAN1_MISO 13
+#define PIN_CAN1_CS 10
+#define PIN_CAN1_INT 8 /* INT#, active low */
 
 /* BOOT button (SW1), the boot strap pin, used as the user button as on
  * OpenDIAG hardware v1. */

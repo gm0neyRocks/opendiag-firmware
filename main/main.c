@@ -10,6 +10,7 @@
 #include "esp_task_wdt.h"
 #include "ble_uart.h"
 #include "button.h"
+#include "can_bus.h"
 #include "comm_iface.h"
 #include "common.h"
 #include "elm327_at.h"
@@ -364,6 +365,8 @@ void app_main(void) {
                  esp_err_to_name(err));
         abort();
     }
+
+    can_bus_quiet();
 
     /* Print chip information */
     esp_chip_info_t chip_info;

@@ -14,11 +14,17 @@ esp_err_t can_bus_setup(int baud_rate);
 esp_err_t can_bus_teardown(void);
 /**
  * Route the next CAN open to the OBD socket (pins 6/14, false) or to the
- * AUX_CAN header J3 (true). AUX always opens listen-only. Refused with
- * ESP_ERR_INVALID_STATE while a bus is open. Not kept across a reset.
+ * second CAN port (true). A second port that shares the TWAI controller (the
+ * AUX_CAN header J3) always opens listen-only; one with its own controller
+ * (OPENDIAG_HAS_CAN1_MCP251XFD) opens as asked. Refused with
+ * ESP_ERR_INVALID_STATE while a bus is open, and ESP_ERR_NOT_SUPPORTED on a
+ * board with one port. Not kept across a reset.
  */
 esp_err_t can_bus_use_aux(bool aux);
 bool can_bus_aux(void);
+/** Take a CAN controller outside this chip off its bus, whatever state a crash
+ * left it in. Call once at start, before any bus is opened. */
+void can_bus_quiet(void);
 int can_send(const struct can_frame *frame);
 int can_receive(struct can_frame *frame, TickType_t ticks_to_wait);
 

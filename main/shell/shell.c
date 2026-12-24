@@ -1383,7 +1383,7 @@ static void can_load_command(int argc, char **argv) {
         goto out;
     }
     if (listen_only) {
-        printf("can load: CAN is listen-only (canport aux); use canport obd\n");
+        printf("can load: CAN is open listen-only\n");
         goto out;
     }
 
@@ -1696,11 +1696,21 @@ static void ctrl_command(int argc, char **argv) {
     printf("%s\n", out);
 }
 
+/* What each port is on this board. */
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+#define CANPORT_AUX "aux (CAN1)"
+#define CANPORT_OBD "obd (CAN0)"
+#else
+#define CANPORT_AUX "aux (J3, listen-only)"
+#define CANPORT_OBD "obd (pins 6/14)"
+#endif
+
 /**
  * @brief Command handler for 'canport'
  *
- * Picks which transceiver the next CAN open uses: the OBD socket or the
- * AUX_CAN header. AUX is always listen-only. Back to obd after a reset.
+ * Picks which port the next CAN open uses: the OBD socket or the second CAN
+ * port. The AUX_CAN header is always listen-only; a second port with its own
+ * controller is not. Back to obd after a reset.
  */
 static void canport_command(int argc, char **argv) {
     bool aux;
@@ -1716,7 +1726,7 @@ static void canport_command(int argc, char **argv) {
     if (argc == 2) {
         esp_err_t err = can_bus_use_aux(aux);
         if (err == ESP_ERR_NOT_SUPPORTED) {
-            printf("canport: this board has no AUX_CAN header\n");
+            printf("canport: this board has no second CAN port\n");
             return;
         }
         if (err != ESP_OK) {
@@ -1724,8 +1734,7 @@ static void canport_command(int argc, char **argv) {
             return;
         }
     }
-    printf("canport: %s\n",
-           can_bus_aux() ? "aux (J3, listen-only)" : "obd (pins 6/14)");
+    printf("canport: %s\n", can_bus_aux() ? CANPORT_AUX : CANPORT_OBD);
 }
 
 /**
@@ -1797,8 +1806,8 @@ const shell_command_t commands[] = {
      "Copy ELM327 requests/replies to this console. Usage: elmtrace [on|off]"},
     {"ctrl", ctrl_command, "Run a control command. Usage: ctrl <command>"},
     {"canport", canport_command,
-     "CAN transceiver for the next open: OBD socket or AUX_CAN header "
-     "(listen-only). Usage: canport [obd|aux]"},
+     "CAN port for the next open: " CANPORT_OBD " or " CANPORT_AUX
+     ". Usage: canport [obd|aux]"},
     {NULL, NULL, NULL} // End of list marker
 };
 

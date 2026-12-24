@@ -18,6 +18,12 @@
 #include "driver/gpio.h"
 #include "pinout.h"
 #include "rx_config.h"
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+#include "esp_twai_mcp251xfd.h"
+#if OPENDIAG_HAS_CAN1
+#error "CAN1 is either a transceiver on the TWAI controller or an MCP251xFD"
+#endif
+#endif
 
 /* The interrupt queue is written from the receive interrupt, so it must be in
  * internal RAM. xQueueCreate() takes the default heap, which is internal while
@@ -48,12 +54,18 @@ static bus_listener_t listener;
  * to restart the transmission. A frame built on the caller's stack would be
  * gone by then. So the frames live here, and a send takes the next slot.
  *
- * Two more slots than the driver can be holding at once (CAN_TX_QUEUE_LEN
- * queued plus the one in hardware) is what makes reuse safe: by the time the
+ * One more slot than the driver can be holding at once (CAN_TX_QUEUE_LEN
+ * queued plus those in hardware) is what makes reuse safe: by the time the
  * round trip comes back to a slot, every one of those has been handed over
- * since, so the frame in it cannot still be in flight.
+ * since, so the frame in it cannot still be in flight. The TWAI controller
+ * holds one frame; an MCP251xFD has a FIFO.
  */
-#define CAN_TX_POOL_LEN (CAN_TX_QUEUE_LEN + 2)
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+#define CAN_TX_IN_HARDWARE TWAI_MCP251XFD_TX_FIFO_DEPTH
+#else
+#define CAN_TX_IN_HARDWARE 1
+#endif
+#define CAN_TX_POOL_LEN (CAN_TX_QUEUE_LEN + CAN_TX_IN_HARDWARE + 1)
 
 /** How long a send waits for room when the driver is still busy. */
 #define CAN_TX_TIMEOUT_MS 1000
@@ -75,9 +87,10 @@ static bool manual_recovery;
 /* Listen-only: the controller never drives a bit and the transceiver stays
  * silent, so an unknown bus can be probed at any rate without disturbing it. */
 static bool listen_only_active;
-/* The S3 has one TWAI controller; the GPIO matrix routes it to either
- * transceiver at open. ponytail: one bus at a time - two at once needs a
- * second controller (an external MCP2515 or a newer chip). */
+/* Which port the next open uses. The S3 has one TWAI controller; the GPIO
+ * matrix routes it to either transceiver at open. An MCP251xFD gives CAN1 a
+ * controller of its own, but this file still runs one bus at a time: both at
+ * once needs its state kept per port. */
 static bool aux_requested;
 
 /* A board whose CAN0 transceiver has no silent input leaves PIN_CAN0_SILENT
@@ -104,6 +117,10 @@ static gpio_num_t silent_pin = PIN_CAN0_SILENT; /* transceiver in use */
  * without a silent input: there the TX pad routing does the job (see above). */
 static void transceiver_silence(bool silent) {
 #if CAN_HAS_SILENT_PIN
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+    if (aux_requested)
+        silent = true; /* the pin is CAN0's, which is not the port in use */
+#endif
     gpio_set_level(silent_pin, silent ? 1 : 0);
 #else
     (void)silent;
@@ -547,6 +564,53 @@ static uint16_t can_sample_point_permille(int baud_rate) {
     return (baud_rate == 50000) ? 800 : 750;
 }
 
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+/* CAN1 on the MCP251xFD. Its callbacks run in the driver's task rather than an
+ * interrupt; the FromISR calls in them are valid there too. */
+static esp_err_t new_node_can1(int baud_rate, bool listen_only,
+                               twai_node_handle_t *node) {
+    static bool spi_ready;
+    if (!spi_ready) {
+        const spi_bus_config_t bus = {
+            .sclk_io_num = PIN_CAN1_SCK,
+            .mosi_io_num = PIN_CAN1_MOSI,
+            .miso_io_num = PIN_CAN1_MISO,
+            .quadwp_io_num = -1,
+            .quadhd_io_num = -1,
+        };
+        esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+        if (err != ESP_OK)
+            return err;
+        spi_ready = true;
+    }
+    const twai_mcp251xfd_node_config_t cfg = {
+        .io_cfg = {.cs_gpio = PIN_CAN1_CS, .int_gpio = PIN_CAN1_INT},
+        .bit_timing = {.bitrate = (uint32_t)baud_rate,
+                       .sp_permill = can_sample_point_permille(baud_rate)},
+        .fail_retry_cnt = -1, /* as CAN0, below */
+        .tx_queue_depth = CAN_TX_QUEUE_LEN,
+        .task_core = -1,
+        .flags.enable_listen_only = listen_only,
+    };
+    return twai_new_node_mcp251xfd(SPI2_HOST, &cfg, node);
+}
+#endif
+
+void can_bus_quiet(void) {
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+    /* The controller keeps running through a reset of this chip: one that was
+     * open when the firmware crashed is still acknowledging frames, and may
+     * be sending. Creating a node resets it into configuration mode. */
+    twai_node_handle_t node = NULL;
+    esp_err_t err =
+        can_node ? ESP_ERR_INVALID_STATE : new_node_can1(500000, true, &node);
+    if (err == ESP_OK)
+        err = twai_node_delete(node);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "CAN1 controller: %s", esp_err_to_name(err));
+#endif
+}
+
 static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only) {
     esp_err_t err;
 
@@ -648,9 +712,14 @@ static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only) {
     /* A bus that will not come up is a protocol the client cannot have, not a
      * reason to restart the adapter: vif_bus_open() turns any error here into
      * an ELM327 protocol failure, and the search moves on to the next one. */
-    err = twai_new_node_onchip(&node_config, &can_node);
+#if OPENDIAG_HAS_CAN1_MCP251XFD
+    if (aux_requested)
+        err = new_node_can1(baud_rate, listen_only, &can_node);
+    else
+#endif
+        err = twai_new_node_onchip(&node_config, &can_node);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "twai_new_node_onchip failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "creating the CAN node failed: %s", esp_err_to_name(err));
         can_node = NULL;
         goto fail;
     }
@@ -745,8 +814,8 @@ esp_err_t can_bus_use_aux(bool aux) {
      * the wrong transceiver un-silenced at close. */
     if (can_node)
         return ESP_ERR_INVALID_STATE;
-#if !OPENDIAG_HAS_CAN1
-    /* No AUX_CAN transceiver on this board: refuse before touching state. */
+#if !OPENDIAG_HAS_CAN1 && !OPENDIAG_HAS_CAN1_MCP251XFD
+    /* No second CAN port on this board: refuse before touching state. */
     if (aux)
         return ESP_ERR_NOT_SUPPORTED;
 #endif
@@ -754,11 +823,7 @@ esp_err_t can_bus_use_aux(bool aux) {
     return ESP_OK;
 }
 
-#if OPENDIAG_HAS_CAN1
 bool can_bus_aux(void) { return aux_requested; }
-#else
-bool can_bus_aux(void) { return false; }
-#endif
 
 static esp_err_t can_ops_open(const bus_cfg_t *cfg) {
     /* The controller takes its rate at install time and cannot be retimed

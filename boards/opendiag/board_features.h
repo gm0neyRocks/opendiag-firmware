@@ -6,6 +6,9 @@
 
 /* CAN1 transceiver on the AUX_CAN header (CAN bus with its own pins). */
 #define OPENDIAG_HAS_CAN1 1
+/* CAN1 on an MCP2517FD or MCP2518FD (SPI) with its own transceiver, in place of
+ * OPENDIAG_HAS_CAN1. A full port: it transmits unless opened listen-only. */
+#define OPENDIAG_HAS_CAN1_MCP251XFD 0
 /* K-Line transceiver. */
 #define OPENDIAG_HAS_KLINE 1
 /* J1850 PWM and VPW transceiver (shared MODE, TX and RX pins). */
